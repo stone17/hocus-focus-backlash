@@ -974,8 +974,9 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
         // Only this user-facing live run (the pane, and the sequence instruction that goes through it) copies the user's
         // settings in. Internal static so the opt-in is unit-testable without running the engine.
         internal static void ApplyTargetHfrOptions(AutoFocusEngineOptions options, IAutoFocusOptions userOptions) {
-            if (userOptions == null) {
-                // No user options (a VM built without them, as several unit tests do): leave the feature off.
+            if (options == null || userOptions == null) {
+                // Nothing to copy into or from (unit tests stub the engine so GetOptions returns null, or build the VM
+                // without user options): leave the feature off.
                 return;
             }
             options.TargetHfr = userOptions.TargetHfr;
