@@ -965,6 +965,19 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
             }
         }
 
+        // Opt-in for the Target HFR early stop. AutoFocusEngine.GetOptions deliberately leaves these at their defaults
+        // (feature off) because the Inspector, Tilt Adapter Wizard and Optimizer need a full curve for every region.
+        // Only this user-facing live run (the pane, and the sequence instruction that goes through it) copies the user's
+        // settings in. Internal static so the opt-in is unit-testable without running the engine.
+        internal static void ApplyTargetHfrOptions(AutoFocusEngineOptions options, IAutoFocusOptions userOptions) {
+            options.TargetHfr = userOptions.TargetHfr;
+            options.TargetHfrTolerancePercent = userOptions.TargetHfrTolerancePercent;
+            options.TargetHfrRefineZonePercent = userOptions.TargetHfrRefineZonePercent;
+            options.TargetHfrRefineStepFactor = userOptions.TargetHfrRefineStepFactor;
+        }
+
+        private void ApplyTargetHfrOptions(AutoFocusEngineOptions options) => ApplyTargetHfrOptions(options, autoFocusOptions);
+
         // Cancellation source for the in-flight live AutoFocus run started via StartAutoFocus, linked to the caller's
         // token (the sequence's or the pane's). CancelAutoFocus() trips it so the sequence-item popup's close (X)
         // button can stop the run and then close. Null whenever no live run is in flight. The replay path has its own
@@ -1003,6 +1016,7 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
                 var options = autoFocusEngine.GetOptions(imagingFilter: imagingFilter);
 
                 ApplyFrameReviewOptions(options);
+                ApplyTargetHfrOptions(options);
                 var result = await autoFocusEngine.Run(options, imagingFilter, autoFocusRunCts.Token, progress);
                 if (result == null || !result.Succeeded) {
                     return null;

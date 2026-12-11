@@ -60,6 +60,10 @@ namespace NINA.Joko.Plugins.HocusFocus.Tests.Inspection {
         public int FocuserOffset { get; set; }
         public int MaxBlindStepsPerDirection { get; set; }
         public bool ReverseInitialDirection { get; set; }
+        public double TargetHfr { get; set; }
+        public double TargetHfrTolerancePercent { get; set; } = 3.0;
+        public double TargetHfrRefineZonePercent { get; set; } = 10.0;
+        public double TargetHfrRefineStepFactor { get; set; } = 0.5;
         public int MaxOutlierRejections { get; set; }
         public double OutlierRejectionConfidence { get; set; } = 0.95;
         public bool WeightedHyperbolicFitEnabled { get; set; }

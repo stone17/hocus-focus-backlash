@@ -273,6 +273,18 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
             }
 
             /// <summary>
+            /// Target HFR early stop: the final point IS a measured frame, not a fit result. Sets the final focus point and
+            /// the final-validation HFR straight from the accepted measurement, so nothing downstream derives the final
+            /// position from the (live, possibly sparse) fit.
+            /// </summary>
+            public void SetMeasuredFinalPoint(int position, MeasureAndError measurement) {
+                lock (SubMeasurementsLock) {
+                    this.FinalFocusPoint = new DataPoint(position, measurement.Measure);
+                    this.FinalHFR = measurement;
+                }
+            }
+
+            /// <summary>
             /// Behavior A (symmetric-window exclusion at finalization only). Excludes fit-input points that fall
             /// outside the window <c>minimum ± (offsetSteps+0.5)*stepSize</c>, then refits on the kept subset, so a
             /// lopsided or far-from-focus sweep does not bias the final fit. The window is centered on the FITTED
@@ -573,6 +585,28 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
             return stepOutsThisDir >= effectiveCap;
         }
 
+        // ---- Target HFR early stop ------------------------------------------------------------------------------
+
+        // True when a pooled point measurement satisfies the target: 0 < measure <= target * (1 + tolerance%).
+        // Measure == 0 means "no stars detected" in this engine and must never count as a hit. Pure/static so it is
+        // unit-testable without a sweep harness (mirrors ShouldReverseDirection).
+        internal static bool IsTargetReached(double measure, double targetHfr, double tolerancePercent) {
+            if (!(targetHfr > 0.0) || !(measure > 0.0)) {
+                return false;
+            }
+            return measure <= targetHfr * (1.0 + tolerancePercent / 100.0);
+        }
+
+        // Whether the early-stop feature applies to a run with these options. A FocuserOffset is a deliberate bias
+        // FROM the best-HFR position, so "stay where we measured the target" contradicts it; contrast-detection AF has
+        // no HFR. Either way the normal (fit) path runs.
+        internal static bool IsTargetModeActive(AutoFocusEngineOptions options) {
+            return options != null
+                && options.TargetHfr > 0.0
+                && options.FocuserOffset == 0
+                && options.AutoFocusMethod == AFMethodEnum.STARHFR;
+        }
+
         // Builds the diagnostic explaining WHY the HFR-improvement validation rejected a region. The generic
         // "Failed assessing HFR at the initial position" gave no way to tell which region failed or why; this
         // names the region (the same integer the detector logs as "Region: N") and distinguishes the three
@@ -672,6 +706,10 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
                     this.FocusRegionStates = ImmutableList.ToImmutableList(regions.Select((r, i) => new AutoFocusRegionState(this, i, r, options.AutoFocusMethod, options.AutoFocusCurveFitting)));
                 }
                 this.AlglibAPI = alglibAPI;
+                this.TargetModeActive = IsTargetModeActive(options) && this.FocusRegionStates.Count == 1;
+                if (this.TargetModeActive) {
+                    this.EffectiveTargetHfr = options.TargetHfr;
+                }
             }
 
             public IAlglibAPI AlglibAPI { get; private set; }
@@ -695,6 +733,21 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
             // Region index that tripped the last validation failure (HFR-improvement checks), so the metadata.json
             // FailureReason can name it. Null when the failure has no single associated region.
             public int? LastFailureRegionIndex { get; set; } = null;
+
+            // Target HFR early stop (run-local). TargetModeActive is fixed at construction: the feature needs the options
+            // to opt in AND exactly one region (the Inspector / Tilt / Optimizer analyze several regions and need a full
+            // curve for each). EffectiveTargetHfr is the threshold base the walk compares against; it starts as the
+            // user's TargetHfr and is never written back to the user's option.
+            public bool TargetModeActive { get; private set; }
+            public double? EffectiveTargetHfr { get; set; }
+            public int? AcceptedPosition { get; private set; }
+            public MeasureAndError? AcceptedMeasurement { get; private set; }
+            public AutoFocusStopReason StopReason { get; set; } = AutoFocusStopReason.Fitted;
+
+            public void SetAccepted(int position, MeasureAndError measurement) {
+                AcceptedPosition = position;
+                AcceptedMeasurement = measurement;
+            }
 
             public List<Task> InitialHFRTasks { get; private set; } = new List<Task>();
             public List<Task> AnalysisTasks { get; private set; } = new List<Task>();
@@ -758,6 +811,9 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
                 LastFailureMode = AutoFocusFailureMode.None;
                 LastCalculatedFocusPoint = -1;
                 LastFailureRegionIndex = null;
+                AcceptedPosition = null;
+                AcceptedMeasurement = null;
+                StopReason = AutoFocusStopReason.Fitted;
                 ImageNumber = 0;
                 ++AttemptNumber;
             }
@@ -1373,6 +1429,49 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
             }
         }
 
+        /// <summary>
+        /// Target HFR early stop. Records the accepted point on the state and sets region 0's final point/HFR from the
+        /// measurement. The walk then unwinds and <see cref="ValidateCalculatedFocusPosition"/> takes its no-fit path.
+        /// </summary>
+        private void AcceptTargetPoint(AutoFocusState state, int position, MeasureAndError measurement, string where) {
+            var target = state.EffectiveTargetHfr ?? state.Options.TargetHfr;
+            var tolerance = state.Options.TargetHfrTolerancePercent;
+            state.SetAccepted(position, measurement);
+            state.FocusRegionStates[0].SetMeasuredFinalPoint(position, measurement);
+            Logger.Info($"Target HFR reached ({where}): position {position}, HFR {measurement.Measure:0.000} <= {target * (1.0 + tolerance / 100.0):0.000} (target {target:0.000} + {tolerance:0.##}%), {state.Options.FramesPerPoint} frame(s) pooled. Stopping the sweep.");
+        }
+
+        /// <summary>
+        /// Target HFR early stop check for a just-started focus point. Only does anything in target mode: it waits for the
+        /// point's analysis (serializing analysis so the FIRST qualifying point stops the walk, not one ten points later),
+        /// reads the pooled measurement for <paramref name="focuserPosition"/> and accepts it when it is within the
+        /// threshold. Returns true when the point was accepted and the walk must stop. With target mode off it returns
+        /// false without awaiting anything, so the existing walk is byte-identical.
+        /// </summary>
+        private async Task<bool> TryAcceptTargetPointAsync(AutoFocusState state, int focuserPosition, string where, CancellationToken token) {
+            if (!state.TargetModeActive) {
+                return false;
+            }
+
+            await Task.WhenAll(state.AnalysisTasks);
+            token.ThrowIfCancellationRequested();
+
+            var regionState = state.FocusRegionStates[0];
+            MeasureAndError measurement;
+            lock (regionState.SubMeasurementsLock) {
+                if (!regionState.MeasurementsByFocuserPoint.TryGetValue(focuserPosition, out measurement)) {
+                    return false;
+                }
+            }
+
+            if (!IsTargetReached(measurement.Measure, state.EffectiveTargetHfr ?? 0.0, state.Options.TargetHfrTolerancePercent)) {
+                return false;
+            }
+
+            AcceptTargetPoint(state, focuserPosition, measurement, where);
+            return true;
+        }
+
         private async Task StartInitialFocusPoints(int initialFocusPosition, AutoFocusState autoFocusState, CancellationToken token, IProgress<ApplicationStatus> progress) {
             if (autoFocusState.Options.AutoFocusMethod == AFMethodEnum.STARHFR && autoFocusState.Options.ValidateHfrImprovement) {
                 var firstRegionState = autoFocusState.FocusRegionStates[0];
@@ -1391,6 +1490,24 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
             lock (firstRegionState.SubMeasurementsLock) {
                 if (autoFocusState.Options.ValidateHfrImprovement && firstRegionState.InitialHFR.HasValue && firstRegionState.InitialHFR.Value.Measure == 0.0) {
                     throw new InitialHFRFailedException();
+                }
+            }
+
+            // Target HFR early stop, initial-position shortcut: the initial frame was already measured (that is what
+            // ValidateHfrImprovement buys), so if it is within threshold the focuser is already where we want it. Accept
+            // without moving. Only for the first attempt at the true starting position: a re-centered retry sweeps from a
+            // different position than the one the initial HFR was measured at.
+            if (autoFocusState.TargetModeActive
+                && autoFocusState.Options.ValidateHfrImprovement
+                && autoFocusState.AttemptNumber == 1
+                && initialFocusPosition == autoFocusState.InitialFocuserPosition) {
+                MeasureAndError? initialHfr;
+                lock (firstRegionState.SubMeasurementsLock) {
+                    initialHfr = firstRegionState.InitialHFR;
+                }
+                if (initialHfr.HasValue && IsTargetReached(initialHfr.Value.Measure, autoFocusState.EffectiveTargetHfr ?? 0.0, autoFocusState.Options.TargetHfrTolerancePercent)) {
+                    AcceptTargetPoint(autoFocusState, initialFocusPosition, initialHfr.Value, "initial position");
+                    return;
                 }
             }
 
@@ -1415,6 +1532,9 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
                 leftMostPosition = Math.Min(leftMostPosition, targetFocuserPosition);
                 rightMostPosition = Math.Max(rightMostPosition, targetFocuserPosition);
                 await StartAutoFocusPoint(targetFocuserPosition, autoFocusState, FocusPointMeasurementAction, false, token, progress);
+                if (await TryAcceptTargetPointAsync(autoFocusState, targetFocuserPosition, "seed point", token)) {
+                    return;
+                }
             }
 
             Logger.Info("Waiting on initial focuser move analyses");
@@ -1511,6 +1631,9 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
                         token.ThrowIfCancellationRequested();
                         await StartAutoFocusPoint(actualFocuserPosition, autoFocusState, FocusPointMeasurementAction, false, token, progress);
                         token.ThrowIfCancellationRequested();
+                        if (await TryAcceptTargetPointAsync(autoFocusState, actualFocuserPosition, "right fill-in point", token)) {
+                            return;
+                        }
                     }
                     break;
                 } else if (rightTrendComplete) {
@@ -1529,6 +1652,9 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
                         token.ThrowIfCancellationRequested();
                         await StartAutoFocusPoint(actualFocuserPosition, autoFocusState, FocusPointMeasurementAction, false, token, progress);
                         token.ThrowIfCancellationRequested();
+                        if (await TryAcceptTargetPointAsync(autoFocusState, actualFocuserPosition, "left fill-in point", token)) {
+                            return;
+                        }
                     }
                     break;
                 }
@@ -1583,6 +1709,9 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
 
                     Logger.Info("Waiting on next left movement analysis");
                     await Task.WhenAll(autoFocusState.AnalysisTasks);
+                    if (await TryAcceptTargetPointAsync(autoFocusState, actualFocuserPosition, "left walk point", token)) {
+                        return;
+                    }
                 } else { // if (rightTrendCount < offsetSteps) {
                     ++rightStepOuts;
                     lastStepDirection = WalkDirection.Right;
@@ -1599,6 +1728,9 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
 
                     Logger.Info("Waiting on next right movement analysis");
                     await Task.WhenAll(autoFocusState.AnalysisTasks);
+                    if (await TryAcceptTargetPointAsync(autoFocusState, actualFocuserPosition, "right walk point", token)) {
+                        return;
+                    }
                 }
 
                 // Ensure we don't have too many measurements in flight, since we need completed analyses to determine stopping conditions
@@ -1652,6 +1784,16 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
 
             using (var stopWatch = MyStopWatch.Measure()) {
                 InitializeSave(autoFocusState);
+
+                if (autoFocusState.Options.TargetHfr > 0.0) {
+                    if (autoFocusState.TargetModeActive) {
+                        Logger.Info($"Target HFR early stop enabled: target {autoFocusState.Options.TargetHfr:0.000}, tolerance {autoFocusState.Options.TargetHfrTolerancePercent:0.##}%");
+                    } else if (autoFocusState.Options.FocuserOffset != 0) {
+                        Logger.Warning($"Target HFR {autoFocusState.Options.TargetHfr:0.000} is ignored because a focuser offset ({autoFocusState.Options.FocuserOffset}) is set: the offset deliberately biases the final position away from the best HFR, so the normal fitted AutoFocus runs instead.");
+                    } else {
+                        Logger.Warning($"Target HFR {autoFocusState.Options.TargetHfr:0.000} is ignored for this run (it needs HFR autofocus on a single region); the normal fitted AutoFocus runs instead.");
+                    }
+                }
 
                 // Make sure this is set after changing the filter, in case offsets are used
                 int initialFocusPosition = focuserMediator.GetInfo().Position;
@@ -1857,6 +1999,11 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
             AutoFocusState autoFocusState,
             CancellationToken token,
             IProgress<ApplicationStatus> progress) {
+            // Target HFR early stop accepted a measured point during the walk: skip the whole fit/move/validate path.
+            if (autoFocusState.AcceptedPosition.HasValue) {
+                return ValidateAcceptedTargetPoint(autoFocusState);
+            }
+
             var rSquaredThreshold = profileService.ActiveProfile.FocuserSettings.RSquaredThreshold;
 
             // When the calculated point falls outside the swept range we DEFER the rejection (rather than returning
@@ -2003,35 +2150,64 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
             }
 
             if (autoFocusState.Options.AutoFocusMethod == AFMethodEnum.STARHFR && autoFocusState.Options.ValidateHfrImprovement) {
-                // Gate on region 0 — the primary/full-frame region that drives the focus decision — ONLY. A
-                // transient dropout in a corner/sub-region (e.g. one initial frame where a region momentarily
-                // detects no usable stars) must not discard an otherwise-good autofocus. This mirrors the
-                // region-0-only early guard in StartBlindFocusPoints. Every region's HFR is still logged by the
-                // detector for diagnosis; corner dropouts are simply non-fatal here.
-                var primaryRegionState = autoFocusState.FocusRegionStates[0];
-                lock (primaryRegionState.SubMeasurementsLock) {
-                    var hfrFailureMode = EvaluateHfrImprovement(primaryRegionState.InitialHFR, primaryRegionState.FinalHFR, autoFocusState.Options.HFRImprovementThreshold);
-                    if (hfrFailureMode != AutoFocusFailureMode.None) {
-                        autoFocusState.LastFailureMode = hfrFailureMode;
-                        autoFocusState.LastFailureRegionIndex = primaryRegionState.RegionIndex;
-                        switch (hfrFailureMode) {
-                            case AutoFocusFailureMode.FinalHfrMissing:
-                                Logger.Warning(DescribeHfrValidationFailure("final focus point", primaryRegionState.RegionIndex, primaryRegionState.FinalHFR, primaryRegionState.FinalHFRSubMeasurements, autoFocusState.Options.FramesPerPoint));
-                                Notification.ShowWarning($"Failed assessing HFR at the final focus point (Region {primaryRegionState.RegionIndex}). See log for details.");
-                                break;
-                            case AutoFocusFailureMode.InitialHfrFailed:
-                                Logger.Warning(DescribeHfrValidationFailure("initial position", primaryRegionState.RegionIndex, primaryRegionState.InitialHFR, primaryRegionState.InitialHFRSubMeasurements, autoFocusState.Options.FramesPerPoint));
-                                Notification.ShowWarning($"Failed assessing HFR at the initial position (Region {primaryRegionState.RegionIndex}). See log for details.");
-                                break;
-                            case AutoFocusFailureMode.HfrRegression:
-                                Logger.Warning($"New focus point HFR {primaryRegionState.FinalHFR?.Measure} is significantly worse than original HFR {primaryRegionState.InitialHFR?.Measure}");
-                                Notification.ShowWarning(string.Format(Loc.Instance["LblAutoFocusNewWorseThanOriginal"], primaryRegionState.FinalHFR?.Measure, primaryRegionState.InitialHFR?.Measure));
-                                autoFocusState.LastCalculatedFocusPoint = calculatedFocusPoint;
-                                break;
-                        }
-                        return false;
-                    }
+                if (!PassesHfrImprovementValidation(autoFocusState, calculatedFocusPoint)) {
+                    return false;
                 }
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// The HFR-improvement gate (initial vs final HFR) shared by the fit path and the Target HFR early-stop path.
+        /// Records the failure mode on the state and notifies; returns false when the run must be rejected.
+        /// </summary>
+        private bool PassesHfrImprovementValidation(AutoFocusState autoFocusState, int calculatedFocusPoint) {
+            // Gate on region 0 — the primary/full-frame region that drives the focus decision — ONLY. A
+            // transient dropout in a corner/sub-region (e.g. one initial frame where a region momentarily
+            // detects no usable stars) must not discard an otherwise-good autofocus. This mirrors the
+            // region-0-only early guard in StartBlindFocusPoints. Every region's HFR is still logged by the
+            // detector for diagnosis; corner dropouts are simply non-fatal here.
+            var primaryRegionState = autoFocusState.FocusRegionStates[0];
+            lock (primaryRegionState.SubMeasurementsLock) {
+                var hfrFailureMode = EvaluateHfrImprovement(primaryRegionState.InitialHFR, primaryRegionState.FinalHFR, autoFocusState.Options.HFRImprovementThreshold);
+                if (hfrFailureMode != AutoFocusFailureMode.None) {
+                    autoFocusState.LastFailureMode = hfrFailureMode;
+                    autoFocusState.LastFailureRegionIndex = primaryRegionState.RegionIndex;
+                    switch (hfrFailureMode) {
+                        case AutoFocusFailureMode.FinalHfrMissing:
+                            Logger.Warning(DescribeHfrValidationFailure("final focus point", primaryRegionState.RegionIndex, primaryRegionState.FinalHFR, primaryRegionState.FinalHFRSubMeasurements, autoFocusState.Options.FramesPerPoint));
+                            Notification.ShowWarning($"Failed assessing HFR at the final focus point (Region {primaryRegionState.RegionIndex}). See log for details.");
+                            break;
+                        case AutoFocusFailureMode.InitialHfrFailed:
+                            Logger.Warning(DescribeHfrValidationFailure("initial position", primaryRegionState.RegionIndex, primaryRegionState.InitialHFR, primaryRegionState.InitialHFRSubMeasurements, autoFocusState.Options.FramesPerPoint));
+                            Notification.ShowWarning($"Failed assessing HFR at the initial position (Region {primaryRegionState.RegionIndex}). See log for details.");
+                            break;
+                        case AutoFocusFailureMode.HfrRegression:
+                            Logger.Warning($"New focus point HFR {primaryRegionState.FinalHFR?.Measure} is significantly worse than original HFR {primaryRegionState.InitialHFR?.Measure}");
+                            Notification.ShowWarning(string.Format(Loc.Instance["LblAutoFocusNewWorseThanOriginal"], primaryRegionState.FinalHFR?.Measure, primaryRegionState.InitialHFR?.Measure));
+                            autoFocusState.LastCalculatedFocusPoint = calculatedFocusPoint;
+                            break;
+                    }
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Target HFR early stop: the sweep accepted a measured point, so there is NO fit to validate. None of
+        /// ApplyFinalSymmetricWindow / SelectBestHyperbolicModel / CalculateFinalFocusPoint / ComputeLeaveOneOutStability, the
+        /// R² / reduced-χ² gates or the out-of-bounds check runs, and no move or extra exposure is made: the accepted
+        /// point's frame is the final-validation frame and the focuser is already there. The initial-vs-final HFR
+        /// regression gate still runs, so an accepted point can still fail validation (and then restores the initial
+        /// position exactly as a fit-path failure does).
+        /// </summary>
+        private bool ValidateAcceptedTargetPoint(AutoFocusState autoFocusState) {
+            var acceptedPosition = autoFocusState.AcceptedPosition.Value;
+            autoFocusState.StopReason = AutoFocusStopReason.TargetReached;
+            if (autoFocusState.Options.ValidateHfrImprovement && !PassesHfrImprovementValidation(autoFocusState, acceptedPosition)) {
+                autoFocusState.StopReason = AutoFocusStopReason.Fitted;
+                return false;
             }
             return true;
         }
@@ -2217,6 +2393,7 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
 
                 return new AutoFocusResult() {
                     Succeeded = completed,
+                    StopReason = autoFocusState.StopReason,
                     InitialFocuserPosition = autoFocusState.InitialFocuserPosition,
                     ImageSize = autoFocusState.ImageSize,
                     StepSize = autoFocusState.Options.AutoFocusStepSize,
@@ -2960,7 +3137,8 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
                 Temperature = temperature,
                 Duration = duration,
                 SaveFolder = state.SaveFolder,
-                ImageSize = state.ImageSize
+                ImageSize = state.ImageSize,
+                StopReason = state.StopReason
             });
         }
 

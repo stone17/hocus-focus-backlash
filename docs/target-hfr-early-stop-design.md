@@ -231,3 +231,29 @@ Also: `documentation/docs/overview/autofocus.md` (options table + a short "Targe
 - Seed walk: position-driven loop reaches `initial ∓ step` with and without a zone entry.
 - Zone ≤ tolerance: refinement is inert and a single warning is logged.
 - Options: round-trip, defaults, range validation, `ResetDefaults`; UI controls and tooltips present.
+
+## 10. Phase 0 audit: consumers of the fit result on the completion path
+
+Done before any engine code (plan Phase 0). Every reader of `Fittings` / `FinalFocusPoint` on a successful run, and what it
+does for a `TargetReached` run (no final fit; `FinalFocusPoint = (accepted position, accepted HFR)`; `Fittings` hold the last
+*live* fits, which may be empty or built from fewer than 3 points).
+
+**Result shape (decided).** `AutoFocusRegionState` gets a method that sets `FinalFocusPoint` and `FinalHFR` directly from
+the accepted measurement. A new `AutoFocusStopReason { Fitted, TargetReached }` rides on `AutoFocusState`,
+`AutoFocusCompletedEventArgs` and `AutoFocusResult`. `Fitted` is the default, so every existing path is unchanged.
+
+| Consumer | Reads | Behavior on a `TargetReached` run |
+|---|---|---|
+| `AutoFocusEngine.OnCompleted` | `s.FinalFocusPoint` -> `EstimatedFinalHFR/Position`, `FinalFocuserPosition`; `s.Fittings` | Final position/HFR come from the accepted point (correct). `Fittings` is passed through as the live fits. Does not assume the fit minimum equals the final position. Adds `StopReason`. |
+| `AutoFocusEngine.RunImpl` -> `AutoFocusResult` | `rs.FinalFocusPoint`, `rs.Fittings` | Same as above; adds `StopReason`. |
+| `AutoFocusEngine.WriteReplayMetadata` | `rs.FinalFocusPoint`, `rs.Fittings?.HyperbolicFitting?.RSquared`, `?.SelectedHyperbolicFitModel` | Already null-tolerant (`?.`). R² is the live fit's or null. A later replay re-fits the saved frames, so it will not reproduce the early stop; that is expected and documented. |
+| `HocusFocusVM.AutoFocusEngine_CompletedNoReport` | `firstRegion.EstimatedFinal*` -> `FinalFocusPoint`; `firstRegion.Fittings` (guarded by `!= null`) re-synced into the VM fit properties | Final marker = measured point. Fit properties get the last live fits (possibly null members, which the chart already handles during a live run). No change needed. |
+| `HocusFocusVM.AutoFocusEngine_Completed` | `firstRegion.FinalHFR ?? EstimatedFinalHFR`, then `GenerateReport` | `FinalHFR` is the accepted measurement. No change needed. |
+| `HocusFocusReport.GenerateReport` | `fittings.TrendlineFitting/QuadraticFitting/HyperbolicFitting/GaussianFitting` | Null-tolerant on every member (`x != null ? ... : null`, `x?.Expression ?? ""`, `?? double.NaN`). `fittings` itself is never null (`new AutoFocusFitting()`). The report's `CalculatedFocusPoint` is the measured point. Phase 5 adds an optional `StopReason`. |
+| `HocusFocusVM.AutoFocusEngine_MeasurementPointCompleted` | `e.Fittings.*` | Live path, unchanged by this feature. |
+| NINA core sequence/AF consumers | `LastReport` (`CalculatedFocusPoint`, `MeasurePoints`, `Intersections`), `AutoFocusInfo(report.Temperature, report.CalculatedFocusPoint.Position, ...)` | Only needs the calculated position and temperature; `Intersections.*` are already nullable in the report. |
+| `InspectorVM`, `TiltModel`, `TiltAdapterWizard`, Optimizer, `Rerun` | `RegionResults[i].Fittings`, `EstimatedFinal*` | Never opt in (`GetOptions` leaves `TargetHfr = 0`; the target mode also requires exactly one region), so they always have a full fit. A test pins this. |
+| Chart / info panel | VM `FinalFocusPoint` + fit properties | Draws the live curve as today and marks the measured final point. Nothing derives the final position from the fit. |
+
+Conclusion: no consumer needs to change for correctness; every one is either null-tolerant already or reads the explicitly-set
+final point. The only additions are the `StopReason` plumbing (engine, event args, result, report).

@@ -60,6 +60,10 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
             focuserOffset = optionsAccessor.GetValueInt32("FocuserOffset", 0);
             maxBlindStepsPerDirection = optionsAccessor.GetValueInt32(nameof(MaxBlindStepsPerDirection), 8);
             reverseInitialDirection = optionsAccessor.GetValueBoolean(nameof(ReverseInitialDirection), false);
+            targetHfr = optionsAccessor.GetValueDouble(nameof(TargetHfr), 0.0);
+            targetHfrTolerancePercent = optionsAccessor.GetValueDouble(nameof(TargetHfrTolerancePercent), 3.0);
+            targetHfrRefineZonePercent = optionsAccessor.GetValueDouble(nameof(TargetHfrRefineZonePercent), 10.0);
+            targetHfrRefineStepFactor = optionsAccessor.GetValueDouble(nameof(TargetHfrRefineStepFactor), 0.5);
             maxOutlierRejections = optionsAccessor.GetValueInt32(nameof(MaxOutlierRejections), 0);
             outlierRejectionConfidence = optionsAccessor.GetValueDouble(nameof(OutlierRejectionConfidence), 0.95);
             weightedHyperbolicFitEnabled = optionsAccessor.GetValueBoolean(nameof(WeightedHyperbolicFitEnabled), true);
@@ -80,6 +84,10 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
             FocuserOffset = 0;
             MaxBlindStepsPerDirection = 8;
             ReverseInitialDirection = false;
+            TargetHfr = 0.0;
+            TargetHfrTolerancePercent = 3.0;
+            TargetHfrRefineZonePercent = 10.0;
+            TargetHfrRefineStepFactor = 0.5;
             MaxOutlierRejections = 0;
             OutlierRejectionConfidence = 0.95;
             WeightedHyperbolicFitEnabled = true;
@@ -238,6 +246,78 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
                 if (reverseInitialDirection != value) {
                     reverseInitialDirection = value;
                     optionsAccessor.SetValueBoolean(nameof(ReverseInitialDirection), reverseInitialDirection);
+                    RaisePropertyChanged();
+                }
+            }
+        }
+
+        private double targetHfr;
+
+        /// <summary>Stop AutoFocus at the first measured point within tolerance of this HFR. 0 disables the feature.</summary>
+        public double TargetHfr {
+            get => targetHfr;
+            set {
+                if (targetHfr != value) {
+                    if (double.IsNaN(value) || double.IsInfinity(value) || value < 0) {
+                        throw new ArgumentException("TargetHfr must be a finite number >= 0 (0 disables the feature)", nameof(TargetHfr));
+                    }
+
+                    targetHfr = value;
+                    optionsAccessor.SetValueDouble(nameof(TargetHfr), targetHfr);
+                    RaisePropertyChanged();
+                }
+            }
+        }
+
+        private double targetHfrTolerancePercent;
+
+        /// <summary>Accept window above <see cref="TargetHfr"/>, in percent.</summary>
+        public double TargetHfrTolerancePercent {
+            get => targetHfrTolerancePercent;
+            set {
+                if (targetHfrTolerancePercent != value) {
+                    if (double.IsNaN(value) || double.IsInfinity(value) || value < 0.5 || value > 50) {
+                        throw new ArgumentException("TargetHfrTolerancePercent must be between 0.5 and 50 percent", nameof(TargetHfrTolerancePercent));
+                    }
+
+                    targetHfrTolerancePercent = value;
+                    optionsAccessor.SetValueDouble(nameof(TargetHfrTolerancePercent), targetHfrTolerancePercent);
+                    RaisePropertyChanged();
+                }
+            }
+        }
+
+        private double targetHfrRefineZonePercent;
+
+        /// <summary>A measured point within this percent of <see cref="TargetHfr"/> puts the sweep in the refine zone. 0 disables refinement.</summary>
+        public double TargetHfrRefineZonePercent {
+            get => targetHfrRefineZonePercent;
+            set {
+                if (targetHfrRefineZonePercent != value) {
+                    if (double.IsNaN(value) || double.IsInfinity(value) || value < 0 || value > 100) {
+                        throw new ArgumentException("TargetHfrRefineZonePercent must be between 0 and 100 percent", nameof(TargetHfrRefineZonePercent));
+                    }
+
+                    targetHfrRefineZonePercent = value;
+                    optionsAccessor.SetValueDouble(nameof(TargetHfrRefineZonePercent), targetHfrRefineZonePercent);
+                    RaisePropertyChanged();
+                }
+            }
+        }
+
+        private double targetHfrRefineStepFactor;
+
+        /// <summary>Step size multiplier inside the refine zone. 1.0 disables refinement.</summary>
+        public double TargetHfrRefineStepFactor {
+            get => targetHfrRefineStepFactor;
+            set {
+                if (targetHfrRefineStepFactor != value) {
+                    if (double.IsNaN(value) || double.IsInfinity(value) || value < 0.1 || value > 1.0) {
+                        throw new ArgumentException("TargetHfrRefineStepFactor must be between 0.1 and 1.0", nameof(TargetHfrRefineStepFactor));
+                    }
+
+                    targetHfrRefineStepFactor = value;
+                    optionsAccessor.SetValueDouble(nameof(TargetHfrRefineStepFactor), targetHfrRefineStepFactor);
                     RaisePropertyChanged();
                 }
             }

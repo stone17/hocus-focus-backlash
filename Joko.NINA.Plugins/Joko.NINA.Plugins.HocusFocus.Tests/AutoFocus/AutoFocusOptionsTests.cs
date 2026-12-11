@@ -278,4 +278,120 @@ public class AutoFocusOptionsTests {
             Assert.Throws<ArgumentException>(() => options.ReducedChiSquaredRejectionThreshold = double.PositiveInfinity);
         });
     }
+
+    // ---- Target HFR early stop ----
+
+    [Test]
+    public void TargetHfr_Defaults() {
+        var (options, _, _) = Build();
+        Assert.Multiple(() => {
+            Assert.That(options.TargetHfr, Is.EqualTo(0.0), "0 = feature off");
+            Assert.That(options.TargetHfrTolerancePercent, Is.EqualTo(3.0));
+            Assert.That(options.TargetHfrRefineZonePercent, Is.EqualTo(10.0));
+            Assert.That(options.TargetHfrRefineStepFactor, Is.EqualTo(0.5));
+        });
+    }
+
+    [Test]
+    public void TargetHfr_SettersPersistAndRoundTripThroughTheAccessor() {
+        var (options, store, profile) = Build();
+        options.TargetHfr = 2.4;
+        options.TargetHfrTolerancePercent = 5.0;
+        options.TargetHfrRefineZonePercent = 20.0;
+        options.TargetHfrRefineStepFactor = 0.25;
+
+        Assert.Multiple(() => {
+            Assert.That(store.Snapshot[nameof(AutoFocusOptions.TargetHfr)], Is.EqualTo(2.4));
+            Assert.That(store.Snapshot[nameof(AutoFocusOptions.TargetHfrTolerancePercent)], Is.EqualTo(5.0));
+            Assert.That(store.Snapshot[nameof(AutoFocusOptions.TargetHfrRefineZonePercent)], Is.EqualTo(20.0));
+            Assert.That(store.Snapshot[nameof(AutoFocusOptions.TargetHfrRefineStepFactor)], Is.EqualTo(0.25));
+        });
+
+        // A second instance over the same store sees the persisted values (profile reload path).
+        var reloaded = new AutoFocusOptions(profile, store);
+        Assert.Multiple(() => {
+            Assert.That(reloaded.TargetHfr, Is.EqualTo(2.4));
+            Assert.That(reloaded.TargetHfrTolerancePercent, Is.EqualTo(5.0));
+            Assert.That(reloaded.TargetHfrRefineZonePercent, Is.EqualTo(20.0));
+            Assert.That(reloaded.TargetHfrRefineStepFactor, Is.EqualTo(0.25));
+        });
+    }
+
+    [Test]
+    public void TargetHfr_ResetDefaultsRestoresDefaults() {
+        var (options, _, _) = Build();
+        options.TargetHfr = 3.0;
+        options.TargetHfrTolerancePercent = 10.0;
+        options.TargetHfrRefineZonePercent = 50.0;
+        options.TargetHfrRefineStepFactor = 0.2;
+
+        options.ResetDefaults();
+
+        Assert.Multiple(() => {
+            Assert.That(options.TargetHfr, Is.EqualTo(0.0));
+            Assert.That(options.TargetHfrTolerancePercent, Is.EqualTo(3.0));
+            Assert.That(options.TargetHfrRefineZonePercent, Is.EqualTo(10.0));
+            Assert.That(options.TargetHfrRefineStepFactor, Is.EqualTo(0.5));
+        });
+    }
+
+    [TestCase(nameof(AutoFocusOptions.TargetHfr), 2.5)]
+    [TestCase(nameof(AutoFocusOptions.TargetHfrTolerancePercent), 7.0)]
+    [TestCase(nameof(AutoFocusOptions.TargetHfrRefineZonePercent), 25.0)]
+    [TestCase(nameof(AutoFocusOptions.TargetHfrRefineStepFactor), 0.75)]
+    public void TargetHfr_SettersRaisePropertyChanged(string propertyName, double newValue) {
+        var (options, _, _) = Build();
+        var raised = new List<string>();
+        options.PropertyChanged += (_, e) => raised.Add(e.PropertyName);
+        typeof(AutoFocusOptions).GetProperty(propertyName).SetValue(options, newValue);
+        Assert.That(raised, Does.Contain(propertyName));
+    }
+
+    // Each row: property, lowest accepted, highest accepted (null = unbounded above), just-outside-low, just-outside-high.
+    [TestCase(nameof(AutoFocusOptions.TargetHfr), 0.0, 1000.0, -0.001, null)]
+    [TestCase(nameof(AutoFocusOptions.TargetHfrTolerancePercent), 0.5, 50.0, 0.499, 50.001)]
+    [TestCase(nameof(AutoFocusOptions.TargetHfrRefineZonePercent), 0.0, 100.0, -0.001, 100.001)]
+    [TestCase(nameof(AutoFocusOptions.TargetHfrRefineStepFactor), 0.1, 1.0, 0.099, 1.001)]
+    public void TargetHfr_RangeBoundariesAreAcceptedAndJustOutsideIsRejected(
+        string propertyName, double lowestAccepted, double highestAccepted, double belowLow, double? aboveHigh) {
+        var (options, store, _) = Build();
+        var prop = typeof(AutoFocusOptions).GetProperty(propertyName);
+
+        Assert.Multiple(() => {
+            // Move off the default first so a boundary equal to the default still exercises the setter.
+            Assert.DoesNotThrow(() => prop.SetValue(options, highestAccepted), $"{propertyName} high boundary");
+            Assert.That(prop.GetValue(options), Is.EqualTo(highestAccepted));
+            Assert.DoesNotThrow(() => prop.SetValue(options, lowestAccepted), $"{propertyName} low boundary");
+            Assert.That(prop.GetValue(options), Is.EqualTo(lowestAccepted));
+
+            var ex = Assert.Throws<System.Reflection.TargetInvocationException>(() => prop.SetValue(options, belowLow));
+            Assert.That(ex.InnerException, Is.TypeOf<ArgumentException>());
+            if (aboveHigh.HasValue) {
+                var exHigh = Assert.Throws<System.Reflection.TargetInvocationException>(() => prop.SetValue(options, aboveHigh.Value));
+                Assert.That(exHigh.InnerException, Is.TypeOf<ArgumentException>());
+            }
+
+            // A rejected value must neither stick nor persist: the setters throw, they do not clamp.
+            Assert.That(prop.GetValue(options), Is.EqualTo(lowestAccepted));
+            Assert.That(store.Snapshot[propertyName], Is.EqualTo(lowestAccepted));
+        });
+    }
+
+    [TestCase(nameof(AutoFocusOptions.TargetHfr))]
+    [TestCase(nameof(AutoFocusOptions.TargetHfrTolerancePercent))]
+    [TestCase(nameof(AutoFocusOptions.TargetHfrRefineZonePercent))]
+    [TestCase(nameof(AutoFocusOptions.TargetHfrRefineStepFactor))]
+    public void TargetHfr_RejectsNaNAndInfinity(string propertyName) {
+        var (options, _, _) = Build();
+        var prop = typeof(AutoFocusOptions).GetProperty(propertyName);
+        var before = prop.GetValue(options);
+
+        Assert.Multiple(() => {
+            foreach (var bad in new[] { double.NaN, double.PositiveInfinity, double.NegativeInfinity }) {
+                var ex = Assert.Throws<System.Reflection.TargetInvocationException>(() => prop.SetValue(options, bad), $"{propertyName}={bad}");
+                Assert.That(ex.InnerException, Is.TypeOf<ArgumentException>());
+            }
+            Assert.That(prop.GetValue(options), Is.EqualTo(before));
+        });
+    }
 }

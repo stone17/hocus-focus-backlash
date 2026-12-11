@@ -71,6 +71,42 @@ namespace NINA.Joko.Plugins.HocusFocus.Tests.AutoFocus {
                 perFilterStore: store);
         }
 
+        // The Target HFR options are opt-in per call site (HocusFocusVM sets them after GetOptions). GetOptions must
+        // never copy them: the Inspector, Tilt Adapter Wizard, Optimizer and replay all call it and need a full
+        // curve for every region, which an early stop would break.
+        [Test]
+        public void GetOptions_DoesNotCopyTheTargetHfrOptions() {
+            var ha = new FilterInfo("Ha", 0, 0);
+            var userOptions = Substitute.For<IAutoFocusOptions>();
+            userOptions.TargetHfr.Returns(2.5);
+            userOptions.TargetHfrTolerancePercent.Returns(7.0);
+            userOptions.TargetHfrRefineZonePercent.Returns(25.0);
+            userOptions.TargetHfrRefineStepFactor.Returns(0.25);
+            var engine = new AutoFocusEngine(
+                profileService: MakeProfileService(false, ha),
+                cameraMediator: Substitute.For<ICameraMediator>(),
+                filterWheelMediator: MakeWheel(ha),
+                focuserMediator: Substitute.For<IFocuserMediator>(),
+                guiderMediator: Substitute.For<IGuiderMediator>(),
+                imagingMediator: Substitute.For<IImagingMediator>(),
+                imageDataFactory: Substitute.For<IImageDataFactory>(),
+                starDetectionSelector: Substitute.For<IPluggableBehaviorSelector<IStarDetection>>(),
+                starAnnotatorSelector: Substitute.For<IPluggableBehaviorSelector<IStarAnnotator>>(),
+                autoFocusOptions: userOptions,
+                starAnnotatorOptions: Substitute.For<IStarAnnotatorOptions>(),
+                alglibAPI: new AlglibAPI(),
+                perFilterStore: MakeStore(enabled: false));
+
+            var options = engine.GetOptions(imagingFilter: ha);
+
+            Assert.Multiple(() => {
+                Assert.That(options.TargetHfr, Is.EqualTo(0.0), "TargetHfr is opt-in; GetOptions must leave the feature off");
+                Assert.That(options.TargetHfrTolerancePercent, Is.EqualTo(3.0));
+                Assert.That(options.TargetHfrRefineZonePercent, Is.EqualTo(10.0));
+                Assert.That(options.TargetHfrRefineStepFactor, Is.EqualTo(0.5));
+            });
+        }
+
         [Test]
         public void FeatureOff_UsesProfileGeometry() {
             var ha = new FilterInfo("Ha", 0, 0);

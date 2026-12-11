@@ -133,6 +133,22 @@ namespace NINA.Joko.Plugins.HocusFocus.Interfaces {
         /// backlash compensation fires on decreasing moves (e.g. SCT primary-mirror focusers) avoid it for most of the run.
         /// </summary>
         public bool ReverseInitialDirection { get; set; }
+
+        /// <summary>
+        /// Target HFR for the early-stop feature. 0 disables the whole feature. Deliberately NOT copied by
+        /// <c>AutoFocusEngine.GetOptions</c>: only the user-facing live run opts in, because the Inspector, Tilt Adapter
+        /// Wizard and Optimizer need a full curve for every region.
+        /// </summary>
+        public double TargetHfr { get; set; }
+
+        /// <summary>Accept window above <see cref="TargetHfr"/>, in percent. Meaningful only when <see cref="TargetHfr"/> &gt; 0.</summary>
+        public double TargetHfrTolerancePercent { get; set; } = 3.0;
+
+        /// <summary>A measured point within this percent of <see cref="TargetHfr"/> puts the sweep in the refine zone. 0 disables refinement.</summary>
+        public double TargetHfrRefineZonePercent { get; set; } = 10.0;
+
+        /// <summary>Step size multiplier inside the refine zone. 1.0 disables refinement.</summary>
+        public double TargetHfrRefineStepFactor { get; set; } = 0.5;
         public int MaxOutlierRejections { get; set; }
         public double OutlierRejectionConfidence { get; set; }
         public bool WeightedHyperbolicFitEnabled { get; set; }
@@ -296,8 +312,17 @@ namespace NINA.Joko.Plugins.HocusFocus.Interfaces {
         public AutoFocusRegionPoint[] WindowExcludedPoints { get; set; }
     }
 
+    /// <summary>Why a successful run ended. <c>Fitted</c> (the default, and every pre-existing path) means the final position
+    /// came from the fitted curve. <c>TargetReached</c> means the Target HFR early stop accepted a measured point: the final
+    /// position is that point, not a fit result, and the fittings are only the last live fits.</summary>
+    public enum AutoFocusStopReason {
+        Fitted,
+        TargetReached
+    }
+
     public class AutoFocusResult {
         public bool Succeeded { get; set; }
+        public AutoFocusStopReason StopReason { get; set; }
         public int InitialFocuserPosition { get; set; }
         public int StepSize { get; set; }
 
@@ -359,6 +384,7 @@ namespace NINA.Joko.Plugins.HocusFocus.Interfaces {
     }
 
     public class AutoFocusCompletedEventArgs : AutoFocusFinishedEventArgsBase {
+        public AutoFocusStopReason StopReason { get; set; }
     }
 
     public class AutoFocusFailedEventArgs : AutoFocusFinishedEventArgsBase {
