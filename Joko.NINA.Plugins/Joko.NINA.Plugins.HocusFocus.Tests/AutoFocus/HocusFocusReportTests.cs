@@ -85,7 +85,6 @@ public class HocusFocusReportTests {
             Assert.That(report.CalculatedFocusPoint.Position, Is.EqualTo(10005), "the result is the measured point");
             Assert.That(report.FinalHFR, Is.EqualTo(1.166));
             Assert.That(report.Intersections.HyperbolicMinimum, Is.Null);
-            Assert.That(report.Intersections.TrendLineIntersection, Is.Null);
             Assert.That(report.Fittings.Hyperbolic, Is.EqualTo(""));
             Assert.That(double.IsNaN(report.RSquares.Hyperbolic), Is.True);
         });

@@ -1568,6 +1568,12 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
                 if (firstRegionState.InitialHFR == null) {
                     autoFocusState.ResetInitialHFRMeasurements();
                     await StartAutoFocusPoint(initialFocusPosition, autoFocusState, InitialHFRMeasurementAction, false, token, progress);
+                    if (autoFocusState.TargetModeActive) {
+                        // OnNextAttempt (which runs right after this) clears AnalysisTasks, so the initial-position shortcut in
+                        // StartBlindFocusPoints would otherwise race the still-running analysis and see no InitialHFR. Wait here,
+                        // only in target mode, so the default path keeps overlapping this analysis with the first seed move.
+                        await Task.WhenAll(autoFocusState.AnalysisTasks.ToArray());
+                    }
                 }
             }
         }

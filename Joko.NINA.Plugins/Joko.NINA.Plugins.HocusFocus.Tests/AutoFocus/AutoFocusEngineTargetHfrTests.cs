@@ -252,16 +252,18 @@ namespace NINA.Joko.Plugins.HocusFocus.Tests.AutoFocus {
 
         [Test]
         public async Task TargetBelowTheCurveFloor_RunsTheNormalSweepUnchanged() {
-            // Nothing ever reaches 0.5 (the floor is 1.0), so target mode must never accept. Until Phase 4 changes the
-            // fallback, the walk AND the final fit move must be exactly the target-off run: serializing the analysis
-            // changes timing, not the trajectory.
+            // Nothing ever reaches 0.5 (the floor is 1.0), so target mode must never accept. The blind walk must be exactly
+            // the target-off run (serializing the analysis changes timing, not the trajectory); only the final approach
+            // differs, by the backlash-safe waypoint above the fitted point.
             var off = await RunSweep(Focus + 10, null);
             var unreachable = await RunSweep(Focus + 10, o => o.TargetHfr = 0.5);
 
             Assert.Multiple(() => {
                 Assert.That(unreachable.Result.Succeeded, Is.True);
                 Assert.That(unreachable.Result.StopReason, Is.EqualTo(AutoFocusStopReason.Fitted));
-                Assert.That(unreachable.History, Is.EqualTo(off.History).AsCollection);
+                Assert.That(unreachable.History.Take(off.History.Length - 1).ToArray(), Is.EqualTo(off.History.Take(off.History.Length - 1).ToArray()).AsCollection,
+                    "the walk is unchanged");
+                Assert.That(unreachable.History.TakeLast(2).ToArray(), Is.EqualTo(new[] { Focus + StepSize, Focus }).AsCollection, "overshoot, then approach");
                 Assert.That(unreachable.Result.RegionResults[0].EstimatedFinalFocuserPosition,
                     Is.EqualTo(off.Result.RegionResults[0].EstimatedFinalFocuserPosition));
             });
@@ -442,16 +444,20 @@ namespace NINA.Joko.Plugins.HocusFocus.Tests.AutoFocus {
         }
 
         [Test]
-        public async Task Fallback_SweepEndsFarEnoughOnTheFarSide_MovesDirectly() {
-            // Default start Focus + 10 ends its right fill-in at Focus + 25, 25 above the fitted point, past the 5-step overshoot.
+        public async Task Fallback_SweepEndsBelowTheFittedPoint_OvershootsThenApproachesFromAbove() {
+            // The default walk ends on the low side (9975) and the seed direction is decreasing, so the fitted point must be
+            // approached from above: the only change from today's run is a waypoint at Focus + step (overshoot = step, no
+            // backlash configured) inserted before the final move to Focus.
             var off = await RunSweep(Focus + 10, null);
             var fallback = await RunSweep(Focus + 10, o => o.TargetHfr = 0.5);
 
+            var expected = off.History.Take(off.History.Length - 1).Concat(new[] { Focus + StepSize, Focus }).ToArray();
             Assert.Multiple(() => {
+                Assert.That(off.History[^1], Is.EqualTo(Focus), "sanity: today's final move is the fitted point");
                 Assert.That(fallback.Result.Succeeded, Is.True);
                 Assert.That(fallback.Result.StopReason, Is.EqualTo(AutoFocusStopReason.Fitted));
                 Assert.That(fallback.Completed.Iteration, Is.EqualTo(1), "the verification passed, so there is no repeat");
-                Assert.That(fallback.History, Is.EqualTo(off.History).AsCollection, "today's single direct move");
+                Assert.That(fallback.History, Is.EqualTo(expected).AsCollection, "today's walk, then waypoint above, then down to the fit");
             });
         }
 
