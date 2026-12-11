@@ -114,17 +114,17 @@ namespace NINA.Joko.Plugins.HocusFocus.Tests.AutoFocus {
 
         private sealed record RunOutcome(AutoFocusResult Result, int[] History, AutoFocusCompletedEventArgs Completed);
 
-        private static DegradationScenario SteepScenario() {
+        private static DegradationScenario SteepScenario(Func<int, double> extraHfr = null) {
             return new DegradationScenario(Focus, StepSize) {
-                BaselineHfr = pos => Math.Sqrt(1.0 + Math.Pow(0.12 * (pos - Focus), 2.0))
+                BaselineHfr = pos => Math.Sqrt(1.0 + Math.Pow(0.12 * (pos - Focus), 2.0)) + (extraHfr?.Invoke(pos) ?? 0.0)
             };
         }
 
-        private static async Task<RunOutcome> RunSweep(int start, Action<AutoFocusEngineOptions> configure) {
-            var scenario = SteepScenario();
+        private static async Task<RunOutcome> RunSweep(int start, Action<AutoFocusEngineOptions> configure, DegradationScenario scenario = null, Action<NINA.Profile.Interfaces.IProfileService> configureProfile = null) {
+            scenario ??= SteepScenario();
             var options = AutoFocusEngineSweepBatteryTests.DefaultSweepOptions(scenario, OffsetSteps);
             configure?.Invoke(options);
-            var harness = AutoFocusEngineSweepBatteryTests.BuildHarness(scenario, options, start, Focus - 5000, Focus + 5000);
+            var harness = AutoFocusEngineSweepBatteryTests.BuildHarness(scenario, options, start, Focus - 5000, Focus + 5000, configureProfile);
             AutoFocusCompletedEventArgs completed = null;
             harness.Engine.Completed += (_, e) => completed = e;
 
@@ -277,6 +277,249 @@ namespace NINA.Joko.Plugins.HocusFocus.Tests.AutoFocus {
             Assert.Multiple(() => {
                 Assert.That(run.Result.StopReason, Is.EqualTo(AutoFocusStopReason.Fitted), "an offset contradicts staying where the target was measured");
                 Assert.That(run.History.Length, Is.GreaterThan(OffsetSteps), "the full sweep ran instead of stopping at the first seeds");
+            });
+        }
+
+        // ---- Phase 3: step refinement ------------------------------------------------------------------------------
+        //
+        // Fine step for step 5 at factor 0.5 is Math.Round(2.5, AwayFromZero) = 3. Narrow-window geometry: target 1.0 with a
+        // 1% tolerance accepts only |d| <= 1.18 from focus, i.e. d in {-1, 0, 1}. A step-5 grid that sits at d = 2 mod 5
+        // (..., 7, 2, -3, ...) steps over that window; refinement (a 10% zone) takes the 3-step from d = 2 to d = -1 and hits.
+
+        [Test]
+        public void ChooseStep_Table() {
+            Assert.Multiple(() => {
+                Assert.That(AutoFocusEngine.ChooseStep(1.05, 1.0, 10.0, 0.5, 3.0, 5), Is.EqualTo(3), "inside the zone");
+                Assert.That(AutoFocusEngine.ChooseStep(1.10, 1.0, 10.0, 0.5, 3.0, 5), Is.EqualTo(3), "exactly on the zone edge");
+                Assert.That(AutoFocusEngine.ChooseStep(1.1001, 1.0, 10.0, 0.5, 3.0, 5), Is.EqualTo(5), "just outside the zone is coarse again");
+                Assert.That(AutoFocusEngine.ChooseStep(null, 1.0, 10.0, 0.5, 3.0, 5), Is.EqualTo(5), "no measurement at the frontier");
+                Assert.That(AutoFocusEngine.ChooseStep(0.0, 1.0, 10.0, 0.5, 3.0, 5), Is.EqualTo(5), "a failed (Measure 0) frontier is never in the zone");
+                Assert.That(AutoFocusEngine.ChooseStep(1.05, 1.0, 10.0, 1.0, 3.0, 5), Is.EqualTo(5), "factor 1.0 disables refinement");
+                Assert.That(AutoFocusEngine.ChooseStep(1.05, 1.0, 0.0, 0.5, 3.0, 5), Is.EqualTo(5), "zone 0 disables refinement");
+                Assert.That(AutoFocusEngine.ChooseStep(1.05, 1.0, 3.0, 0.5, 3.0, 5), Is.EqualTo(5), "zone == tolerance is inert");
+                Assert.That(AutoFocusEngine.ChooseStep(1.05, 1.0, 2.0, 0.5, 3.0, 5), Is.EqualTo(5), "zone < tolerance is inert");
+                Assert.That(AutoFocusEngine.ChooseStep(1.05, 0.0, 10.0, 0.5, 3.0, 5), Is.EqualTo(5), "no target");
+                Assert.That(AutoFocusEngine.ChooseStep(1.05, 1.0, 10.0, 0.1, 3.0, 5), Is.EqualTo(1), "never below one focuser step");
+                Assert.That(AutoFocusEngine.ChooseStep(1.05, 1.0, 10.0, 0.5, 3.0, 1), Is.EqualTo(1), "a one-step size has no finer step");
+            });
+        }
+
+        private static void NarrowWindow(AutoFocusEngineOptions o) {
+            o.TargetHfr = 1.0;
+            o.TargetHfrTolerancePercent = 1.0;
+            o.TargetHfrRefineZonePercent = 10.0;
+            o.TargetHfrRefineStepFactor = 0.5;
+        }
+
+        [Test]
+        public async Task NarrowAcceptWindow_IsHitOnlyWithRefinement() {
+            var refined = await RunSweep(Focus + 12, NarrowWindow);
+            var coarse = await RunSweep(Focus + 12, o => {
+                NarrowWindow(o);
+                o.TargetHfrRefineStepFactor = 1.0;
+            });
+
+            Assert.Multiple(() => {
+                Assert.That(refined.Result.StopReason, Is.EqualTo(AutoFocusStopReason.TargetReached));
+                Assert.That(refined.History, Is.EqualTo(Offsets(37, 32, 27, 22, 17, 12, 7, 2, -1)).AsCollection,
+                    "coarse steps until d = 2 (HFR 1.0285, inside the 10% zone), then one 3-step onto d = -1 (HFR 1.0072)");
+                Assert.That(refined.Result.RegionResults[0].EstimatedFinalFocuserPosition, Is.EqualTo(Focus - 1));
+
+                Assert.That(coarse.Result.StopReason, Is.EqualTo(AutoFocusStopReason.Fitted),
+                    "a step-5 grid at d = 2 mod 5 never lands inside {-1, 0, 1}");
+                Assert.That(coarse.History.Take(8), Is.EqualTo(Offsets(37, 32, 27, 22, 17, 12, 7, 2)).AsCollection);
+            });
+        }
+
+        [Test]
+        public async Task NoRefinementStepReversesDirection() {
+            var refined = await RunSweep(Focus + 12, NarrowWindow);
+            var deltas = refined.History.Zip(refined.History.Skip(1), (a, b) => b - a).ToArray();
+
+            Assert.That(deltas, Is.All.LessThan(0), "seed and walk moves, fine or coarse, keep going the same way");
+        }
+
+        [Test]
+        public async Task FactorOne_ZeroZone_AndZoneNotAboveTolerance_AllMatchTheUnrefinedHistory() {
+            var factorOne = await RunSweep(Focus + 12, o => {
+                NarrowWindow(o);
+                o.TargetHfrRefineStepFactor = 1.0;
+            });
+            var zoneZero = await RunSweep(Focus + 12, o => {
+                NarrowWindow(o);
+                o.TargetHfrRefineZonePercent = 0.0;
+            });
+            var zoneEqualsTolerance = await RunSweep(Focus + 12, o => {
+                NarrowWindow(o);
+                o.TargetHfrRefineZonePercent = 1.0;
+            });
+
+            Assert.Multiple(() => {
+                Assert.That(zoneZero.History, Is.EqualTo(factorOne.History).AsCollection);
+                Assert.That(zoneEqualsTolerance.History, Is.EqualTo(factorOne.History).AsCollection);
+                Assert.That(zoneZero.Result.StopReason, Is.EqualTo(AutoFocusStopReason.Fitted));
+            });
+        }
+
+        [Test]
+        public async Task SeedLoop_IsPositionDriven_AndStillEndsOnInitialMinusOneStep() {
+            // Start 20 below focus (default direction): the seed run starts from an unmeasured d = +10 and must end on initial + step =
+            // d = -15, entering the 25% zone along the way (d = 5 is the first measured seed, HFR 1.166).
+            // Target 1.0 / tolerance 0.5% accepts only d = 0 (|d| < 0.5), which the 3-steps skip over: this isolates the seed
+            // loop rather than the accept.
+            var run = await RunSweep(Focus - 20, o => {
+                o.TargetHfr = 1.0;
+                o.TargetHfrTolerancePercent = 0.5;
+                o.TargetHfrRefineZonePercent = 25.0;
+                o.TargetHfrRefineStepFactor = 0.5;
+            });
+
+            Assert.That(run.History.Take(7), Is.EqualTo(Offsets(5, 2, -1, -4, -7, -12, -15)).AsCollection,
+                "coarse into the zone, fine inside it, coarse again once d = -7 (HFR 1.306) leaves it, and the last step is clamped to d = -15");
+        }
+
+        [Test]
+        public async Task SeedLoop_WithoutZoneEntry_MatchesTheCountDrivenSeeds() {
+            var run = await RunSweep(Focus + 12, NarrowWindow);
+
+            Assert.That(run.History.Take(OffsetSteps), Is.EqualTo(Offsets(37, 32, 27, 22, 17)).AsCollection,
+                "far from the target every step is coarse, so the seeds land where the count-driven loop would put them");
+        }
+
+        [Test]
+        public async Task FinePointsNearTheVertex_DoNotCompleteASideEarly() {
+            // Unreachable target (floor is 1.0) with a 150% zone: nearly every walk point is fine (3-steps: ... 2, -1, -4, ...,
+            // -16), so the left trend (points with HFR > min + 0.1, minimum at d = -1) reaches 5 points at d = -16, a span of
+            // only 15. The span rule (>= (offsetSteps - 1) * step = 20) must keep the side extending, to d = -24 where the
+            // frontier finally leaves the zone and the step goes coarse, so the final fit still gets arm points.
+            var run = await RunSweep(Focus + 12, o => {
+                o.TargetHfr = 0.99;
+                o.TargetHfrTolerancePercent = 0.5;
+                o.TargetHfrRefineZonePercent = 150.0;
+                o.TargetHfrRefineStepFactor = 0.5;
+            });
+
+            Assert.Multiple(() => {
+                Assert.That(run.Result.StopReason, Is.EqualTo(AutoFocusStopReason.Fitted), "the target is below the curve floor");
+                Assert.That(run.Result.Succeeded, Is.True);
+                Assert.That(run.History.Min(), Is.LessThanOrEqualTo(Focus - 21),
+                    "the left arm spans at least 20 positions below the minimum (d = -1); without the span rule the side would complete at d = -16");
+                Assert.That(run.Result.RegionResults[0].EstimatedFinalFocuserPosition, Is.EqualTo(Focus).Within(StepSize));
+            });
+        }
+
+        // ---- Phase 4: fallback approach, verification and the single repeat ------------------------------------------
+        //
+        // An unreachable target (0.5; the curve floor is 1.0) forces the fit fallback. With an exact hyperbola the fitted
+        // minimum HFR is ~1.0 and the verification frame at the fitted point measures ~1.0, so verification passes.
+
+        [Test]
+        public void PlanFinalApproach_Table() {
+            Assert.Multiple(() => {
+                // approachSign -1 (decreasing, the default): direct only when already >= overshoot ABOVE the fitted point.
+                Assert.That(AutoFocusEngine.PlanFinalApproach(current: 1100, fitted: 1000, approachSign: -1, overshoot: 50, min: 0, max: 5000),
+                    Is.EqualTo(((int?)null, 1000)), "100 above: direct");
+                Assert.That(AutoFocusEngine.PlanFinalApproach(1050, 1000, -1, 50, 0, 5000), Is.EqualTo(((int?)null, 1000)), "exactly the overshoot above: direct");
+                Assert.That(AutoFocusEngine.PlanFinalApproach(1049, 1000, -1, 50, 0, 5000), Is.EqualTo(((int?)1050, 1000)), "one short: waypoint above, then down");
+                Assert.That(AutoFocusEngine.PlanFinalApproach(900, 1000, -1, 50, 0, 5000), Is.EqualTo(((int?)1050, 1000)), "below the point: waypoint above, then down");
+                Assert.That(AutoFocusEngine.PlanFinalApproach(1000, 1000, -1, 50, 0, 5000), Is.EqualTo(((int?)1050, 1000)), "already on it: still approach from above");
+
+                // approachSign +1 (ReverseInitialDirection): mirror image.
+                Assert.That(AutoFocusEngine.PlanFinalApproach(900, 1000, 1, 50, 0, 5000), Is.EqualTo(((int?)null, 1000)), "100 below: direct");
+                Assert.That(AutoFocusEngine.PlanFinalApproach(950, 1000, 1, 50, 0, 5000), Is.EqualTo(((int?)null, 1000)), "exactly the overshoot below: direct");
+                Assert.That(AutoFocusEngine.PlanFinalApproach(951, 1000, 1, 50, 0, 5000), Is.EqualTo(((int?)950, 1000)), "one short: waypoint below, then up");
+                Assert.That(AutoFocusEngine.PlanFinalApproach(1100, 1000, 1, 50, 0, 5000), Is.EqualTo(((int?)950, 1000)), "above the point: waypoint below, then up");
+
+                // Clamping: a waypoint outside [min, max] is dropped and the move is direct.
+                Assert.That(AutoFocusEngine.PlanFinalApproach(900, 1000, -1, 50, 0, 1040), Is.EqualTo(((int?)null, 1000)), "waypoint 1050 above the upper limit");
+                Assert.That(AutoFocusEngine.PlanFinalApproach(1100, 20, 1, 50, 0, 5000), Is.EqualTo(((int?)null, 20)), "waypoint -30 below the lower limit");
+                Assert.That(AutoFocusEngine.PlanFinalApproach(900, 1000, -1, 50, 0, 1050), Is.EqualTo(((int?)1050, 1000)), "waypoint exactly on the limit is kept");
+
+                // Degenerate inputs.
+                Assert.That(AutoFocusEngine.PlanFinalApproach(900, 1000, -1, 0, 0, 5000), Is.EqualTo(((int?)null, 1000)), "no overshoot distance");
+                Assert.That(AutoFocusEngine.PlanFinalApproach(900, 1000, 0, 50, 0, 5000), Is.EqualTo(((int?)null, 1000)), "no direction");
+            });
+        }
+
+        [Test]
+        public async Task Fallback_SweepEndsFarEnoughOnTheFarSide_MovesDirectly() {
+            // Default start Focus + 10 ends its right fill-in at Focus + 25, 25 above the fitted point, past the 5-step overshoot.
+            var off = await RunSweep(Focus + 10, null);
+            var fallback = await RunSweep(Focus + 10, o => o.TargetHfr = 0.5);
+
+            Assert.Multiple(() => {
+                Assert.That(fallback.Result.Succeeded, Is.True);
+                Assert.That(fallback.Result.StopReason, Is.EqualTo(AutoFocusStopReason.Fitted));
+                Assert.That(fallback.Completed.Iteration, Is.EqualTo(1), "the verification passed, so there is no repeat");
+                Assert.That(fallback.History, Is.EqualTo(off.History).AsCollection, "today's single direct move");
+            });
+        }
+
+        [TestCase(false, -1)]
+        [TestCase(true, 1)]
+        public async Task Fallback_BacklashLargerThanTheRunUp_OvershootsThenApproachesInTheSeedDirection(bool reverse, int approachSign) {
+            // BacklashIn 100 makes the overshoot distance 100, more than the 25 the sweep ends away from the fitted point,
+            // so the last two moves are the waypoint (100 on the far side of the approach) and then the fitted point.
+            var start = reverse ? Focus - 10 : Focus + 10;
+            var run = await RunSweep(start, o => {
+                o.TargetHfr = 0.5;
+                o.ReverseInitialDirection = reverse;
+            }, configureProfile: profile => profile.ActiveProfile.FocuserSettings.BacklashIn.Returns(100));
+
+            var finalPosition = run.History[^1];
+            Assert.Multiple(() => {
+                Assert.That(run.Result.Succeeded, Is.True);
+                Assert.That(run.Result.StopReason, Is.EqualTo(AutoFocusStopReason.Fitted));
+                Assert.That(finalPosition, Is.EqualTo((int)Math.Round(run.Result.RegionResults[0].EstimatedFinalFocuserPosition)));
+                Assert.That(run.History[^2], Is.EqualTo(finalPosition - approachSign * 100),
+                    "the waypoint is the overshoot distance beyond the fitted point, against the approach direction");
+                Assert.That(Math.Sign(finalPosition - run.History[^2]), Is.EqualTo(approachSign), "the last move arrives in the seed direction");
+                Assert.That(run.Completed.Iteration, Is.EqualTo(1));
+            });
+        }
+
+        // A single bad frame exactly at the vertex (Focus): the sweep grid at d = 2 mod 5 never samples it, so the fit is clean
+        // and the fitted point lands on Focus, where the verification frame then reads 1.2 against a fitted minimum of ~1.0.
+        private static DegradationScenario NotchAtFocus() => SteepScenario(pos => pos == Focus ? 0.2 : 0.0);
+
+        [Test]
+        public async Task Fallback_VerificationMiss_RepeatsExactlyOnce_AndASecondMissIsNotAFailure() {
+            AutoFocusEngineOptions captured = null;
+            var run = await RunSweep(Focus + 12, o => {
+                captured = o;
+                o.TargetHfr = 0.5;
+            }, NotchAtFocus());
+
+            Assert.Multiple(() => {
+                Assert.That(run.Result.Succeeded, Is.True, "a verification miss is a warning, never a failure");
+                Assert.That(run.Completed.Iteration, Is.EqualTo(2), "exactly one re-centered repeat, however the second pass ends");
+                Assert.That(captured.TargetHfr, Is.EqualTo(0.5), "the run-local target T' is never written back to the option");
+            });
+        }
+
+        [Test]
+        public async Task Fallback_TakesTheVerificationFrameEvenWithoutHfrImprovementValidation() {
+            // The repeat decision needs the verification frame; with ValidateHfrImprovement off today's path takes none. The
+            // notch only exists in a frame measured AT the fitted point, so a repeat proves the frame was taken.
+            var run = await RunSweep(Focus + 12, o => {
+                o.TargetHfr = 0.5;
+                o.ValidateHfrImprovement = false;
+            }, NotchAtFocus());
+
+            Assert.Multiple(() => {
+                Assert.That(run.Result.Succeeded, Is.True);
+                Assert.That(run.Completed.Iteration, Is.EqualTo(2));
+            });
+        }
+
+        [Test]
+        public async Task FeatureOff_NeverTakesAVerificationFrameWithoutHfrImprovementValidation() {
+            // Same notch scenario with the feature off: nothing measures the fitted point, so there is no repeat.
+            var run = await RunSweep(Focus + 12, o => o.ValidateHfrImprovement = false, NotchAtFocus());
+
+            Assert.Multiple(() => {
+                Assert.That(run.Result.Succeeded, Is.True);
+                Assert.That(run.Completed.Iteration, Is.EqualTo(1));
             });
         }
     }

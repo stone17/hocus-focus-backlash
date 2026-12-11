@@ -54,6 +54,23 @@ If it fails, the whole run is retried up to NINA's configured number of attempts
 !!! note
     Hocus Focus also supports **per-region** autofocus, detecting and fitting a separate curve for each image region. This underpins field-tilt analysis, where different parts of the sensor reach best focus at different focuser positions.
 
+## Stopping at a target HFR
+
+Set **Target HFR** above 0 to stop an autofocus run as soon as a measured point is good enough, instead of finishing the sweep, fitting the curve and moving to the fitted minimum. The setting applies to autofocus runs started from the AutoFocus panel or from a sequence instruction. The Aberration Inspector, the Tilt Adapter Wizard and the Optimization Wizard always run a full curve and ignore it. It is also ignored when a non-zero **Focuser Offset** is set (the offset deliberately moves the final position away from the best HFR) and for contrast-detection autofocus.
+
+**Early stop.** After each point is measured (all Frames Per Point frames combined), the run stops if `0 < HFR ≤ Target HFR × (1 + Tolerance)`. The focuser stays where that frame was taken: there is no curve fit, no final move and no extra exposure, so backlash cannot move the result off the position that was measured. With **Validate HFR Improvement** on, the initial frame is checked the same way, and a run that starts inside the threshold ends without moving the focuser. The point that ends the run is reported as the final position and HFR. The curve is still drawn live as the points arrive, but the final marker sits on the measured point, which need not be the fit's minimum. The saved report records `StopReason` as `TargetReached`. A frame with no detected stars (HFR 0) never counts.
+
+Each point's analysis is finished before the next move so that the first qualifying point ends the run. This removes the overlap between exposing and analysing, and costs one detection pass per point while the feature is on.
+
+**Step refinement.** HFR changes quickly near focus, so the range of focuser positions that satisfies `Target HFR × (1 + Tolerance)` can be narrower than one AutoFocus step, and a coarse step can jump over it. Once the point being extended from is within **Target HFR Refine Zone** of the target, the sweep uses a step of `step size × Refine Step Factor` (at least 1) for the next move, and returns to the full step if the next point lands outside the zone. Refinement only shortens steps in the direction the sweep is already moving and never adds a reversal. A side of the curve is considered complete only when it has enough points and also spans at least the normal distance from the minimum, so a cluster of fine steps cannot leave the final fit without arms. Set the factor to 1.0 or the zone to 0 to turn refinement off. The zone must be wider than the tolerance, otherwise it has no effect and a warning is written to the log.
+
+**When the target is not reached.** If the sweep finishes without a qualifying point, the curve is fitted as usual. The focuser then overshoots past the fitted point and approaches it from the same direction as the sweep's first moves (decreasing by default, increasing with **Reverse Initial Direction**), so the final move travels further than the backlash in a consistent direction. The overshoot distance is the largest of the AutoFocus step size and NINA's Backlash In and Backlash Out settings. If the sweep already ended far enough on the far side of the fitted point, the move goes there directly. A frame is taken at the fitted point, even when **Validate HFR Improvement** is off, and its HFR is compared with the fitted minimum HFR using the same tolerance. If it is within tolerance, the run is done.
+
+If the verification frame misses, the sweep is repeated once, centered on the fitted point, with the fitted minimum as the target for that repeat. The repeat is separate from NINA's configured number of attempts. If it also fails to verify, the run still succeeds: the result is kept and a warning reports how far the verified HFR is above the fitted minimum. When the fitted minimum itself is above your Target HFR, a notification says so ("Target HFR 1.80 not reached; best fitted HFR 2.40."), which usually means the target should be raised. Your Target HFR setting is never changed by a run.
+
+!!! tip "Choosing a target"
+    Set the target just above the best HFR you actually reach on a good night, not the best value you have ever seen. Keep the tolerance above the frame-to-frame noise in your HFR: with a tolerance tighter than the noise, the verification frame misses often and the repeat runs on most attempts.
+
 ## Reported metrics
 
 | Metric | Meaning |
@@ -94,6 +111,10 @@ All tooltips below are quoted verbatim from the plugin UI.
 | **Focuser Offset** | 0 | any | "Advanced Only! Moves the focuser this fixed amount at the end of an AutoFocus" |
 | **Max Blind Steps Per Direction** | 8 | ≥ 0 (0 disables) | "Maximum number of blind AutoFocus steps attempted in each direction before reversing to try the other side. Set to 0 to disable the cap." |
 | **Reverse Initial Direction** | Off | — | "Start AutoFocus below the current focuser position and take the initial measurements with increasing focuser moves, instead of starting above it with decreasing moves. Enable this when your focuser's backlash compensation fires on decreasing moves (common on SCTs that focus by moving the primary mirror), so most AutoFocus moves avoid it." |
+| **Target HFR (0 = off)** | 0 | ≥ 0 (0 disables) | "Stop AutoFocus at the first measured point whose HFR is at or below this value (plus the tolerance), instead of finishing the sweep and moving to a fitted minimum. 0 disables the feature. Set it just above the best HFR your setup actually reaches." |
+| **Target HFR Tolerance** | 3 % | 0.5–50 | "How far above the Target HFR a measured point may be and still count as reaching it, as a percent of the Target HFR. Keep it above your normal HFR noise (3% or more is recommended). Only used when Target HFR is greater than 0." |
+| **Target HFR Refine Zone** | 10 % | 0–100 | "Once a measured point is within this percent of the Target HFR, the sweep takes smaller steps so a narrow accept window cannot be stepped over. Measured from the Target HFR, not from the tolerance threshold; it only has an effect when larger than the tolerance. 0 disables step refinement." |
+| **Target HFR Refine Step Factor** | 0.5 | 0.1–1.0 | "Multiplier applied to the AutoFocus step size while inside the refine zone. 0.5 halves the step. 1.0 disables step refinement." |
 
 !!! tip "When these help"
     - Leave **Weighted Hyperbolic Fit** on and **Hyperbolic Fit Model** set to **Hybrid (Best Fit)**. Those are the defaults, and they let each run pick its most reliable model and discount noisy points; only the reduced-\(\chi^2\) gate depends on the weighting being enabled.

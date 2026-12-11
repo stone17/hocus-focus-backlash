@@ -1,6 +1,6 @@
 # Target HFR early stop + backlash-safe final approach
 
-**Status:** design, awaiting user review. Not yet planned or implemented.
+**Status:** implemented on `ghilios/target-hfr-early-stop` (plan phases 0 to 5); hardware verification (plan phase 6) is still open. See §11 for where the implementation differs from this text.
 Decisions already made by the user: the fallback shape (§4), a single global target (§2), and step
 refinement within 10 % of the target (§3a, added in a second review round).
 
@@ -257,3 +257,13 @@ the accepted measurement. A new `AutoFocusStopReason { Fitted, TargetReached }` 
 
 Conclusion: no consumer needs to change for correctness; every one is either null-tolerant already or reads the explicitly-set
 final point. The only additions are the `StopReason` plumbing (engine, event args, result, report).
+
+## 11. Implementation notes (deviations from the text above)
+
+- **Fine-step rounding.** `fineStep = max(1, round(stepSize x factor))` rounds halves away from zero, so step 5 at factor 0.5 is 3, not 2.
+- **Overshoot clamp.** NINA's `FocuserInfo` exposes no travel limit, so only the lower bound (0) is known: a waypoint below 0 turns the move into a direct one (logged). A waypoint past the focuser's upper limit is clamped by the mediator, and the final move still arrives in the approach direction over a shorter run-up.
+- **Repeat eligibility.** The single repeat is decided inside the final validation (`VerifyFittedPointAgainstTarget`): it needs the retry to be unused and the fitted point to differ from the current sweep center, the same guard `ShouldRetryFromCalculatedPoint` applies. When no repeat is available the run succeeds with a warning instead of failing.
+- **Order of gates.** The HFR-regression gate runs before the target verification, so a real regression still fails and re-centers as before.
+- **Regression gate on an early stop.** An accepted point always measures below the initial HFR (otherwise the initial position would have been accepted), so that gate cannot fail for an early stop in practice. It is kept as a safety net, not tested.
+- **Chart.** For a `TargetReached` run the final-point marker is drawn at the measured point with no sigma bar, not at the live fit's vertex.
+- **Report.** `HocusFocusReport.StopReason` (string, omitted when null) records `Fitted` or `TargetReached`. The four option values are already in the report through `HocusFocusAutoFocusOptions`.

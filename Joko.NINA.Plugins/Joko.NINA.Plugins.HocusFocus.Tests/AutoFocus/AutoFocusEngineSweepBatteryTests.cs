@@ -784,7 +784,7 @@ namespace NINA.Joko.Plugins.HocusFocus.Tests.AutoFocus {
         /// <paramref name="options"/> (STARHFR + HYPERBOLIC — both the DTO and the profile must agree, since finalization
         /// reads the profile). Everything else is a bare NSubstitute.
         /// </summary>
-        internal static SweepHarness BuildHarness(DegradationScenario scenario, AutoFocusEngineOptions options, int startPosition, int focuserMin, int focuserMax) {
+        internal static SweepHarness BuildHarness(DegradationScenario scenario, AutoFocusEngineOptions options, int startPosition, int focuserMin, int focuserMax, Action<IProfileService> configureProfile = null) {
             var focuser = new MovingFocuserMediator(startPosition, focuserMin, focuserMax);
             var ledger = new SweepFrameLedger();
             var imaging = new StampedImagingMediator(focuser, ledger);
@@ -804,6 +804,7 @@ namespace NINA.Joko.Plugins.HocusFocus.Tests.AutoFocus {
             // with the DTO. R²/χ² thresholds default to 0 ⇒ no fit-quality rejection of a clean fit.
             profileService.ActiveProfile.FocuserSettings.AutoFocusMethod.Returns(options.AutoFocusMethod);
             profileService.ActiveProfile.FocuserSettings.AutoFocusCurveFitting.Returns(options.AutoFocusCurveFitting);
+            configureProfile?.Invoke(profileService);
 
             var engine = new AutoFocusEngine(
                 profileService: profileService,

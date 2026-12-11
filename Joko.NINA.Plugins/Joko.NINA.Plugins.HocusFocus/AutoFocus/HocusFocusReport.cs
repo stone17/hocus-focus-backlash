@@ -11,6 +11,7 @@
 #endregion "copyright"
 
 using Newtonsoft.Json;
+using Newtonsoft.Json.Converters;
 using NINA.Core.Enum;
 using NINA.Image.ImageAnalysis;
 using NINA.Joko.Plugins.HocusFocus.Interfaces;
@@ -64,6 +65,15 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
         [JsonProperty]
         public HyperbolicFitModel? HyperbolicFitModelChosen { get; set; } = null;
 
+        /// <summary>
+        /// Why the run ended: <c>Fitted</c> (the position came from the fitted curve) or <c>TargetReached</c> (the Target HFR
+        /// early stop accepted a measured point, so <c>CalculatedFocusPoint</c> is that measurement and the fit entries only
+        /// describe the last live fit, which may be empty). Null on older reports and on reports that do not record it.
+        /// </summary>
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+        [JsonConverter(typeof(StringEnumConverter))]
+        public AutoFocusStopReason? StopReason { get; set; } = null;
+
         [JsonProperty]
         public StarDetectionRegion Region { get; set; } = StarDetectionRegion.Full;
 
@@ -93,7 +103,8 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
             IAutoFocusOptions hocusFocusAutoFocusOptions,
             TimeSpan duration,
             int acceptedStarCountMin = -1,
-            int acceptedStarCountMax = -1) {
+            int acceptedStarCountMax = -1,
+            AutoFocusStopReason? stopReason = null) {
             var trendlineFitting = fittings.TrendlineFitting;
             var quadraticFitting = fittings.QuadraticFitting;
             var hyperbolicFitting = fittings.HyperbolicFitting;
@@ -118,6 +129,7 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
                     Value = lastFocusPoint?.Focuspoint.Y ?? double.NaN
                 },
                 FinalHFR = finalHFR,
+                StopReason = stopReason,
                 HyperbolicMinimumStdError = alglibHyperbolicFitting?.MinimumStdError ?? double.NaN,
                 HyperbolicReducedChiSquared = alglibHyperbolicFitting?.ReducedChiSquared ?? double.NaN,
                 HyperbolicLeaveOneOutStdError = alglibHyperbolicFitting?.LeaveOneOutStdError ?? double.NaN,

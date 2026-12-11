@@ -544,7 +544,11 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
             InitialHfrFailed,
             FinalPointOutOfBounds,
             HfrRegression,
-            FinalHfrMissing
+            FinalHfrMissing,
+
+            // Target HFR mode, fit fallback: the verification frame at the fitted point is not within tolerance of the fitted
+            // minimum HFR. Retry-eligible (re-centers the sweep on the fitted point), once.
+            TargetNotReached
         }
 
         // Decides whether a final-validation failure should trigger the single-shot retry that re-centers the blind
@@ -554,7 +558,8 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
                 return false;
             }
             var retryEligibleMode = mode == AutoFocusFailureMode.HfrRegression
-                                 || mode == AutoFocusFailureMode.FinalPointOutOfBounds;
+                                 || mode == AutoFocusFailureMode.FinalPointOutOfBounds
+                                 || mode == AutoFocusFailureMode.TargetNotReached;
             if (!retryEligibleMode) {
                 return false;
             }
@@ -605,6 +610,46 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
                 && options.TargetHfr > 0.0
                 && options.FocuserOffset == 0
                 && options.AutoFocusMethod == AFMethodEnum.STARHFR;
+        }
+
+        // Step refinement near the target. The step used to extend a side of the sweep is the nominal step, or a smaller
+        // "fine" step when the HFR at the FRONTIER point being extended is inside the refine zone (0 < HFR <= target *
+        // (1 + zone%)). Stateless: evaluated per step, so the next step is coarse again if the next point lands outside the
+        // zone. Refinement only ever shortens a step in the direction the walk is already going; it adds no reversal.
+        // Inert (returns the nominal step) unless factor < 1 and the zone is wider than the accept tolerance (a zone inside
+        // the tolerance would refine only where the walk has already stopped). Pure/static for unit testing.
+        internal static int ChooseStep(double? frontierHfr, double target, double zonePercent, double factor, double tolerancePercent, int stepSize) {
+            if (!frontierHfr.HasValue || !(frontierHfr.Value > 0.0) || !(target > 0.0)) {
+                return stepSize;
+            }
+            if (!(factor < 1.0) || !(zonePercent > tolerancePercent)) {
+                return stepSize;
+            }
+            if (frontierHfr.Value > target * (1.0 + zonePercent / 100.0)) {
+                return stepSize;
+            }
+            return Math.Max(1, (int)Math.Round(stepSize * factor, MidpointRounding.AwayFromZero));
+        }
+
+        // Target HFR fallback: how to get from where the sweep ended to the fitted point so the focuser ARRIVES in the seed
+        // direction after travelling more than the backlash. approachSign is the direction of every seed move (-1 by default,
+        // +1 with ReverseInitialDirection). When the current position is already on the far side of the fitted point by at
+        // least `overshoot`, a direct move already travels in the approach direction for longer than the backlash, so go
+        // direct. Otherwise return a waypoint `overshoot` beyond the fitted point (opposite to the approach direction),
+        // then the fitted point. The waypoint is clamped away: if it falls outside [min, max] the move is direct and the
+        // caller logs it. Pure/static for unit testing.
+        internal static (int? Overshoot, int Final) PlanFinalApproach(int current, int fitted, int approachSign, int overshoot, int min, int max) {
+            if (overshoot <= 0 || approachSign == 0) {
+                return (null, fitted);
+            }
+            if (approachSign * (fitted - current) >= overshoot) {
+                return (null, fitted);
+            }
+            var waypoint = fitted - (approachSign * overshoot);
+            if (waypoint < min || waypoint > max) {
+                return (null, fitted);
+            }
+            return (waypoint, fitted);
         }
 
         // Builds the diagnostic explaining WHY the HFR-improvement validation rejected a region. The generic
@@ -710,7 +755,13 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
                 if (this.TargetModeActive) {
                     this.EffectiveTargetHfr = options.TargetHfr;
                 }
+                this.RefinementActive = this.TargetModeActive
+                    && options.TargetHfrRefineStepFactor < 1.0
+                    && options.TargetHfrRefineZonePercent > options.TargetHfrTolerancePercent;
             }
+
+            // Step refinement is on only in target mode, with a factor below 1 and a zone wider than the tolerance.
+            public bool RefinementActive { get; private set; }
 
             public IAlglibAPI AlglibAPI { get; private set; }
             public AutoFocusEngineOptions Options { get; private set; }
@@ -739,6 +790,14 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
             // curve for each). EffectiveTargetHfr is the threshold base the walk compares against; it starts as the
             // user's TargetHfr and is never written back to the user's option.
             public bool TargetModeActive { get; private set; }
+
+            // Set by RunAutoFocus before each attempt so the final validation can tell whether the single re-centered repeat
+            // is still available (it is capped independently of TotalNumberOfAttempts) and what the sweep was centered on.
+            public bool CalculatedPointRetryUsed { get; set; }
+            public int CurrentSweepCenter { get; set; } = -1;
+
+            // The original target not being reachable is announced once per run, not once per pass.
+            public bool TargetUnreachableReported { get; set; }
             public double? EffectiveTargetHfr { get; set; }
             public int? AcceptedPosition { get; private set; }
             public MeasureAndError? AcceptedMeasurement { get; private set; }
@@ -1430,6 +1489,37 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
         }
 
         /// <summary>
+        /// The step to extend the sweep from <paramref name="frontierPosition"/>. The nominal step unless step refinement is
+        /// active and the frontier point's measured HFR is inside the refine zone (see <see cref="ChooseStep"/>). The
+        /// frontier's measurement is available because target mode awaits each point's analysis before the next move.
+        /// </summary>
+        private int NextStepSize(AutoFocusState state, int frontierPosition, int stepSize) {
+            if (!state.RefinementActive) {
+                return stepSize;
+            }
+
+            double? frontierHfr = null;
+            var regionState = state.FocusRegionStates[0];
+            lock (regionState.SubMeasurementsLock) {
+                if (regionState.MeasurementsByFocuserPoint.TryGetValue(frontierPosition, out var measurement)) {
+                    frontierHfr = measurement.Measure;
+                }
+            }
+
+            var step = ChooseStep(
+                frontierHfr,
+                state.EffectiveTargetHfr ?? 0.0,
+                state.Options.TargetHfrRefineZonePercent,
+                state.Options.TargetHfrRefineStepFactor,
+                state.Options.TargetHfrTolerancePercent,
+                stepSize);
+            if (step != stepSize) {
+                Logger.Info($"Target HFR refine zone: HFR {frontierHfr:0.000} at {frontierPosition} is within {state.Options.TargetHfrRefineZonePercent:0.##}% of the target, stepping {step} instead of {stepSize}");
+            }
+            return step;
+        }
+
+        /// <summary>
         /// Target HFR early stop. Records the accepted point on the state and sets region 0's final point/HFR from the
         /// measurement. The walk then unwinds and <see cref="ValidateCalculatedFocusPosition"/> takes its no-fit path.
         /// </summary>
@@ -1522,18 +1612,43 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
             var targetFocuserPosition = initialFocusPosition - (seedSign * (offsetSteps + 1) * stepSize);
             int leftMostPosition = int.MaxValue;
             int rightMostPosition = int.MinValue;
-            for (int i = 0; i < offsetSteps; ++i) {
-                var previousFocuserPosition = targetFocuserPosition;
-                targetFocuserPosition = await focuserMediator.MoveFocuser(targetFocuserPosition + (seedSign * stepSize), token);
-                if (reverseInitialDirection ? targetFocuserPosition <= previousFocuserPosition : targetFocuserPosition >= previousFocuserPosition) {
-                    throw new Exception($"Focuser reached its limit at {targetFocuserPosition}");
-                }
+            if (autoFocusState.RefinementActive) {
+                // Position-driven seed loop: keep stepping toward initial -/+ one step (the last seed the count-driven loop
+                // below would reach), with each step chosen by the refine rule. Never overshoots that end position.
+                var seedEndPosition = initialFocusPosition - (seedSign * stepSize);
+                while (seedSign * (targetFocuserPosition - seedEndPosition) < 0) {
+                    var previousFocuserPosition = targetFocuserPosition;
+                    var nextPosition = targetFocuserPosition + (seedSign * NextStepSize(autoFocusState, targetFocuserPosition, stepSize));
+                    if (seedSign * (nextPosition - seedEndPosition) > 0) {
+                        nextPosition = seedEndPosition;
+                    }
 
-                leftMostPosition = Math.Min(leftMostPosition, targetFocuserPosition);
-                rightMostPosition = Math.Max(rightMostPosition, targetFocuserPosition);
-                await StartAutoFocusPoint(targetFocuserPosition, autoFocusState, FocusPointMeasurementAction, false, token, progress);
-                if (await TryAcceptTargetPointAsync(autoFocusState, targetFocuserPosition, "seed point", token)) {
-                    return;
+                    targetFocuserPosition = await focuserMediator.MoveFocuser(nextPosition, token);
+                    if (reverseInitialDirection ? targetFocuserPosition <= previousFocuserPosition : targetFocuserPosition >= previousFocuserPosition) {
+                        throw new Exception($"Focuser reached its limit at {targetFocuserPosition}");
+                    }
+
+                    leftMostPosition = Math.Min(leftMostPosition, targetFocuserPosition);
+                    rightMostPosition = Math.Max(rightMostPosition, targetFocuserPosition);
+                    await StartAutoFocusPoint(targetFocuserPosition, autoFocusState, FocusPointMeasurementAction, false, token, progress);
+                    if (await TryAcceptTargetPointAsync(autoFocusState, targetFocuserPosition, "seed point", token)) {
+                        return;
+                    }
+                }
+            } else {
+                for (int i = 0; i < offsetSteps; ++i) {
+                    var previousFocuserPosition = targetFocuserPosition;
+                    targetFocuserPosition = await focuserMediator.MoveFocuser(targetFocuserPosition + (seedSign * stepSize), token);
+                    if (reverseInitialDirection ? targetFocuserPosition <= previousFocuserPosition : targetFocuserPosition >= previousFocuserPosition) {
+                        throw new Exception($"Focuser reached its limit at {targetFocuserPosition}");
+                    }
+
+                    leftMostPosition = Math.Min(leftMostPosition, targetFocuserPosition);
+                    rightMostPosition = Math.Max(rightMostPosition, targetFocuserPosition);
+                    await StartAutoFocusPoint(targetFocuserPosition, autoFocusState, FocusPointMeasurementAction, false, token, progress);
+                    if (await TryAcceptTargetPointAsync(autoFocusState, targetFocuserPosition, "seed point", token)) {
+                        return;
+                    }
                 }
             }
 
@@ -1611,8 +1726,23 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
                 // and execute the loop
                 var leftTrendCount = trendlineFit.LeftTrend != null ? trendlineFit.LeftTrend.DataPoints.Count() : 0;
                 var rightTrendCount = trendlineFit.RightTrend != null ? trendlineFit.RightTrend.DataPoints.Count() : 0;
-                var leftTrendComplete = leftTrendCount >= offsetSteps && rightTrendCount > 0;
-                var rightTrendComplete = rightTrendCount >= offsetSteps && leftTrendCount > 0;
+                // A side is "satisfied" at offsetSteps trend points. With step refinement on it must ALSO span at least
+                // (offsetSteps - 1) nominal steps from the minimum: fine points sit close to the vertex, so they would
+                // satisfy the count while giving the fallback fit almost no lever arm. With uniform spacing the span
+                // condition holds whenever the count does, so this equals the original rule (and refinement off is exact).
+                var leftSatisfied = leftTrendCount >= offsetSteps;
+                var rightSatisfied = rightTrendCount >= offsetSteps;
+                if (autoFocusState.RefinementActive) {
+                    var requiredSpan = (offsetSteps - 1) * stepSize;
+                    if (leftSatisfied) {
+                        leftSatisfied = trendlineFit.Minimum.X - trendlineFit.LeftTrend.DataPoints.Min(p => p.X) >= requiredSpan;
+                    }
+                    if (rightSatisfied) {
+                        rightSatisfied = trendlineFit.RightTrend.DataPoints.Max(p => p.X) - trendlineFit.Minimum.X >= requiredSpan;
+                    }
+                }
+                var leftTrendComplete = leftSatisfied && rightTrendCount > 0;
+                var rightTrendComplete = rightSatisfied && leftTrendCount > 0;
                 // When both sides are complete, finish the side the walk was heading toward first (left by default,
                 // right when the initial direction is reversed).
                 if (leftTrendComplete && !(reverseInitialDirection && rightTrendComplete)) {
@@ -1621,7 +1751,7 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
                     Logger.Info($"Enough left trend points ({leftTrendCount}) with an established minimum ({trendlineFit.Minimum.X}) to queue remaining right focus points up to {targetMaxFocuserPosition}");
                     while (rightMostPosition < targetMaxFocuserPosition) {
                         var previousTarget = rightMostPosition;
-                        targetFocuserPosition = rightMostPosition + stepSize;
+                        targetFocuserPosition = rightMostPosition + NextStepSize(autoFocusState, rightMostPosition, stepSize);
                         var actualFocuserPosition = await focuserMediator.MoveFocuser(targetFocuserPosition, token);
                         if (actualFocuserPosition <= previousTarget) {
                             throw new Exception($"Focuser reached its limit at {actualFocuserPosition}");
@@ -1642,7 +1772,7 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
                     Logger.Info($"Enough right trend points ({rightTrendCount}) with an established minimum ({trendlineFit.Minimum.X}) to queue remaining left focus points down to {targetMinFocuserPosition}");
                     while (leftMostPosition > targetMinFocuserPosition) {
                         var previousTarget = leftMostPosition;
-                        targetFocuserPosition = leftMostPosition - stepSize;
+                        targetFocuserPosition = leftMostPosition - NextStepSize(autoFocusState, leftMostPosition, stepSize);
                         var actualFocuserPosition = await focuserMediator.MoveFocuser(targetFocuserPosition, token);
                         if (actualFocuserPosition >= previousTarget) {
                             throw new Exception($"Focuser reached its limit at {actualFocuserPosition}");
@@ -1664,7 +1794,7 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
                 // reversal can fire, so the branch taken (and everything inside it) is byte-identical to the original.
                 // With the initial direction reversed the preference mirrors: keep stepping right until the right trend
                 // is complete.
-                var stepLeft = reverseInitialDirection ? rightTrendCount >= offsetSteps : leftTrendCount < offsetSteps;
+                var stepLeft = reverseInitialDirection ? rightSatisfied : !leftSatisfied;
                 if (behaviorBEnabled) {
                     // A step that lowered the lowest MEASURED HFR means this direction is productively descending toward
                     // focus — even before a two-sided bracket forms. We read the lowest measured point directly, NOT
@@ -1697,7 +1827,7 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
                     ++leftStepOuts;
                     lastStepDirection = WalkDirection.Left;
                     var previousTarget = leftMostPosition;
-                    leftMostPosition -= stepSize;
+                    leftMostPosition -= NextStepSize(autoFocusState, leftMostPosition, stepSize);
                     var actualFocuserPosition = await focuserMediator.MoveFocuser(leftMostPosition, token);
                     if (actualFocuserPosition >= previousTarget) {
                         throw new Exception($"Focuser reached its limit at {actualFocuserPosition}");
@@ -1716,7 +1846,7 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
                     ++rightStepOuts;
                     lastStepDirection = WalkDirection.Right;
                     var previousTarget = rightMostPosition;
-                    rightMostPosition += stepSize;
+                    rightMostPosition += NextStepSize(autoFocusState, rightMostPosition, stepSize);
                     var actualFocuserPosition = await focuserMediator.MoveFocuser(rightMostPosition, token);
                     if (actualFocuserPosition <= previousTarget) {
                         throw new Exception($"Focuser reached its limit at {actualFocuserPosition}");
@@ -1788,6 +1918,11 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
                 if (autoFocusState.Options.TargetHfr > 0.0) {
                     if (autoFocusState.TargetModeActive) {
                         Logger.Info($"Target HFR early stop enabled: target {autoFocusState.Options.TargetHfr:0.000}, tolerance {autoFocusState.Options.TargetHfrTolerancePercent:0.##}%");
+                        if (autoFocusState.Options.TargetHfrRefineStepFactor < 1.0
+                            && autoFocusState.Options.TargetHfrRefineZonePercent > 0.0
+                            && !autoFocusState.RefinementActive) {
+                            Logger.Warning($"Target HFR step refinement is inactive: the refine zone ({autoFocusState.Options.TargetHfrRefineZonePercent:0.##}%) must be wider than the tolerance ({autoFocusState.Options.TargetHfrTolerancePercent:0.##}%).");
+                        }
                     } else if (autoFocusState.Options.FocuserOffset != 0) {
                         Logger.Warning($"Target HFR {autoFocusState.Options.TargetHfr:0.000} is ignored because a focuser offset ({autoFocusState.Options.FocuserOffset}) is set: the offset deliberately biases the final position away from the best HFR, so the normal fitted AutoFocus runs instead.");
                     } else {
@@ -1825,6 +1960,8 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
                     reattempt = false;
 
                     autoFocusState.OnNextAttempt();
+                    autoFocusState.CurrentSweepCenter = sweepCenter;
+                    autoFocusState.CalculatedPointRetryUsed = calculatedPointRetryUsed;
                     OnIterationStarted(autoFocusState.AttemptNumber);
 
                     var iterationTaskCts = new CancellationTokenSource();
@@ -2125,10 +2262,19 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
                 var moveTarget = anyRegionOutOfBounds
                     ? Math.Min(outOfBoundsMax, Math.Max(outOfBoundsMin, firstRegionFinalFocusPosition))
                     : firstRegionFinalFocusPosition;
-                await focuserMediator.MoveFocuser(moveTarget, token);
+
+                // Target HFR mode: arrive in the seed direction after travelling more than the backlash, and always take
+                // the verification frame (the repeat decision needs it, even with ValidateHfrImprovement off). An
+                // out-of-bounds point keeps today's clamped single move: it is a diagnostic frame for a failure.
+                var targetApproach = autoFocusState.TargetModeActive && !anyRegionOutOfBounds;
+                if (targetApproach) {
+                    await MoveToFittedPointWithApproach(autoFocusState, moveTarget, token);
+                } else {
+                    await focuserMediator.MoveFocuser(moveTarget, token);
+                }
                 token.ThrowIfCancellationRequested();
 
-                if (autoFocusState.Options.ValidateHfrImprovement) {
+                if (autoFocusState.Options.ValidateHfrImprovement || targetApproach) {
                     Logger.Info($"Validating HFR at final focus position {moveTarget}");
                     await StartAutoFocusPoint(moveTarget, autoFocusState, FinalHFRMeasurementAction, true, token, progress);
                     token.ThrowIfCancellationRequested();
@@ -2154,6 +2300,97 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
                     return false;
                 }
             }
+
+            if (autoFocusState.TargetModeActive && !VerifyFittedPointAgainstTarget(autoFocusState, calculatedFocusPoint)) {
+                return false;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Target HFR fallback move: waypoint beyond the fitted point, then the fitted point, so the focuser arrives travelling
+        /// in the seed direction (the direction the user has already declared backlash-clean). The overshoot distance is
+        /// max(step size, BacklashIn, BacklashOut). A direct move is used when the sweep already ended far enough on the far
+        /// side, or when the waypoint would fall outside the focuser's range.
+        /// </summary>
+        private async Task MoveToFittedPointWithApproach(AutoFocusState state, int fittedPosition, CancellationToken token) {
+            var focuserSettings = profileService.ActiveProfile.FocuserSettings;
+            var overshoot = Math.Max(state.Options.AutoFocusStepSize, Math.Max(focuserSettings.BacklashIn, focuserSettings.BacklashOut));
+            var approachSign = state.Options.ReverseInitialDirection ? 1 : -1;
+            var info = focuserMediator.GetInfo();
+            // NINA's FocuserInfo exposes no travel limit, so only the lower bound (0) is known here. A waypoint past the focuser's
+            // upper limit is clamped by the mediator, which returns the position actually reached; the final move then
+            // still arrives in the approach direction, just over a shorter run-up.
+            const int maxPosition = int.MaxValue;
+            var plan = PlanFinalApproach(info.Position, fittedPosition, approachSign, overshoot, 0, maxPosition);
+
+            if (plan.Overshoot.HasValue) {
+                Logger.Info($"Target HFR final approach: overshooting to {plan.Overshoot.Value} (distance {overshoot}) before approaching the fitted point {plan.Final} in the {(approachSign < 0 ? "decreasing" : "increasing")} direction");
+                await focuserMediator.MoveFocuser(plan.Overshoot.Value, token);
+                token.ThrowIfCancellationRequested();
+            } else if (approachSign * (fittedPosition - info.Position) < overshoot) {
+                Logger.Warning($"Target HFR final approach: the overshoot waypoint {fittedPosition - (approachSign * overshoot)} is below the focuser's minimum position (0), so moving directly to {fittedPosition}");
+            } else {
+                Logger.Info($"Target HFR final approach: already {Math.Abs(fittedPosition - info.Position)} past the fitted point {fittedPosition} in the approach direction (>= {overshoot}), moving directly");
+            }
+            await focuserMediator.MoveFocuser(plan.Final, token);
+        }
+
+        /// <summary>
+        /// Target HFR fallback verification. The fitted minimum HFR becomes the run-local target T' (never written to the
+        /// user's option); the verification frame taken at the fitted point passes when it is within T' x (1 + tolerance).
+        /// On a miss the sweep is repeated ONCE, re-centered on the fitted point with T' as its early-stop target (the existing
+        /// calculated-point retry, capped independently of TotalNumberOfAttempts). If the repeat also misses, or no repeat is
+        /// possible, the run is NOT a failure: it finishes with a warning and the best result, still subject to the
+        /// HFR-regression gate that ran before this.
+        /// </summary>
+        private bool VerifyFittedPointAgainstTarget(AutoFocusState state, int calculatedFocusPoint) {
+            var region = state.FocusRegionStates[0];
+            double? fittedMinimum = null;
+            MeasureAndError? verification;
+            lock (region.SubMeasurementsLock) {
+                fittedMinimum = region.FinalFocusPoint?.Y;
+                verification = region.FinalHFR;
+            }
+            var tolerance = state.Options.TargetHfrTolerancePercent;
+
+            if (!fittedMinimum.HasValue || !(fittedMinimum.Value > 0.0)) {
+                return true;
+            }
+
+            var originalThreshold = state.Options.TargetHfr * (1.0 + tolerance / 100.0);
+            if (fittedMinimum.Value > originalThreshold && !state.TargetUnreachableReported) {
+                state.TargetUnreachableReported = true;
+                Logger.Warning($"Target HFR {state.Options.TargetHfr:0.00} not reached; best fitted HFR {fittedMinimum.Value:0.00}. Consider raising the target.");
+                Notification.ShowWarning($"Target HFR {state.Options.TargetHfr:0.00} not reached; best fitted HFR {fittedMinimum.Value:0.00}.");
+            }
+
+            if (!verification.HasValue || !(verification.Value.Measure > 0.0)) {
+                Logger.Warning("Target HFR verification: no usable HFR was measured at the fitted point, so it could not be checked against the fitted minimum.");
+                return true;
+            }
+
+            var runTarget = fittedMinimum.Value;
+            var verifiedThreshold = runTarget * (1.0 + tolerance / 100.0);
+            if (verification.Value.Measure <= verifiedThreshold) {
+                Logger.Info($"Target HFR verification passed: HFR {verification.Value.Measure:0.000} at the fitted point is within {tolerance:0.##}% of the fitted minimum {runTarget:0.000}");
+                return true;
+            }
+
+            var percentAbove = (verification.Value.Measure / runTarget - 1.0) * 100.0;
+            var canRepeat = !state.CalculatedPointRetryUsed
+                && calculatedFocusPoint >= 0
+                && calculatedFocusPoint != state.CurrentSweepCenter;
+            if (canRepeat) {
+                Logger.Warning($"Target HFR verification failed: HFR {verification.Value.Measure:0.000} at the fitted point {calculatedFocusPoint} is {percentAbove:0.#}% above the fitted minimum {runTarget:0.000}. Repeating the sweep once, centered there, with {runTarget:0.000} as the target.");
+                state.LastFailureMode = AutoFocusFailureMode.TargetNotReached;
+                state.LastCalculatedFocusPoint = calculatedFocusPoint;
+                state.EffectiveTargetHfr = runTarget;
+                return false;
+            }
+
+            Logger.Warning($"Target HFR verification: verified HFR {verification.Value.Measure:0.000} is {percentAbove:0.#}% above the fitted minimum {runTarget:0.000}; no further repeat is available, so keeping this result.");
+            Notification.ShowWarning($"AutoFocus finished, but the verified HFR {verification.Value.Measure:0.00} is {percentAbove:0.#}% above the fitted minimum {runTarget:0.00}.");
             return true;
         }
 
@@ -3091,6 +3328,9 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
                     break;
                 case AutoFocusFailureMode.FinalHfrMissing:
                     baseText = "Final HFR measurement failed";
+                    break;
+                case AutoFocusFailureMode.TargetNotReached:
+                    baseText = "Verified HFR at the fitted focus point is above the fitted minimum";
                     break;
                 default:
                     baseText = "AutoFocus failed";

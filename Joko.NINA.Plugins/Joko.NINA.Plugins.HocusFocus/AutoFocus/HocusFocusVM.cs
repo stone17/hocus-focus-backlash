@@ -564,7 +564,8 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
             DataPoint finalFocusPoint,
             ReportAutoFocusPoint lastAutoFocusPoint,
             StarDetectionRegion region,
-            TimeSpan duration) {
+            TimeSpan duration,
+            AutoFocusStopReason? stopReason = null) {
             var temperature = focuserMediator.GetInfo().Temperature;
             var fittings = new AutoFocusFitting() {
                 GaussianFitting = GaussianFitting,
@@ -592,7 +593,8 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
                 autoFocusOptions: this.autoFocusOptions,
                 duration: duration,
                 acceptedStarCountMin: AcceptedStarCountMin,
-                acceptedStarCountMax: AcceptedStarCountMax);
+                acceptedStarCountMax: AcceptedStarCountMax,
+                stopReason: stopReason);
             if (report != null) {
                 MarkReportGenerated(report.Timestamp);
             }
@@ -652,7 +654,8 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
             StarDetectionRegion region,
             TimeSpan duration,
             int acceptedStarCountMin = -1,
-            int acceptedStarCountMax = -1) {
+            int acceptedStarCountMax = -1,
+            AutoFocusStopReason? stopReason = null) {
             try {
                 var report = HocusFocusReport.GenerateReport(
                     profileService,
@@ -671,7 +674,8 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
                     autoFocusOptions,
                     duration,
                     acceptedStarCountMin,
-                    acceptedStarCountMax
+                    acceptedStarCountMax,
+                    stopReason
                 );
 
                 var reportText = JsonConvert.SerializeObject(report, Formatting.Indented);
@@ -1088,7 +1092,8 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
                 finalFocusPoint: FinalFocusPoint,
                 lastAutoFocusPoint: LastAutoFocusPoint,
                 region: firstRegion.Region,
-                duration: e.Duration);
+                duration: e.Duration,
+                stopReason: e.StopReason);
             if (!string.IsNullOrEmpty(e.SaveFolder)) {
                 SaveRegionReport(e.SaveFolder, e.Iteration, report);
             }
@@ -1241,7 +1246,14 @@ namespace NINA.Joko.Plugins.HocusFocus.AutoFocus {
             // window exclusions at all.
             UpdateAcceptedStarCountRange(firstRegion.RejectedPoints, firstRegion.WindowExcludedPoints);
 
-            RefreshFinalFocusPointError();
+            if (e is AutoFocusCompletedEventArgs completedArgs && completedArgs.StopReason == AutoFocusStopReason.TargetReached) {
+                // The final point is a measured frame, not a fit result: mark it where it was measured (no σ(focus) bar, the
+                // live fit's minimum is not the answer) instead of drawing the fit's vertex.
+                PlotFinalFocusPointWithError.Clear();
+                PlotFinalFocusPointWithError.Add(new ScatterErrorPoint(FinalFocusPoint.X, FinalFocusPoint.Y, 0.0, 0.0));
+            } else {
+                RefreshFinalFocusPointError();
+            }
             AutoFocusDuration = e.Duration;
         }
 

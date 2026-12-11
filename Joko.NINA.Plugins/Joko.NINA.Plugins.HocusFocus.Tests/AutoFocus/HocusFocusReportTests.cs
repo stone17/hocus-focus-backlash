@@ -1,6 +1,15 @@
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using NINA.Image.ImageAnalysis;
 using NINA.Joko.Plugins.HocusFocus.AutoFocus;
 using NINA.Joko.Plugins.HocusFocus.Interfaces;
+using NINA.Profile.Interfaces;
+using NINA.WPF.Base.Utility.AutoFocus;
+using NSubstitute;
 using NUnit.Framework;
+using OxyPlot.Series;
+using System;
+using System.Collections.Generic;
 
 namespace NINA.Joko.Plugins.HocusFocus.Tests.AutoFocus;
 
@@ -28,6 +37,57 @@ public class HocusFocusReportTests {
         Assert.Multiple(() => {
             Assert.That(r.FinalHFR, Is.EqualTo(1.25));
             Assert.That(r.Region.OuterBoundary.Width, Is.EqualTo(0.5));
+        });
+    }
+
+    [Test]
+    public void StopReason_DefaultsToNull_AndIsOmittedFromTheJson() {
+        var json = JObject.Parse(JsonConvert.SerializeObject(new HocusFocusReport()));
+        Assert.Multiple(() => {
+            Assert.That(new HocusFocusReport().StopReason, Is.Null);
+            Assert.That(json.ContainsKey(nameof(HocusFocusReport.StopReason)), Is.False, "old reports and fitted reports stay byte-compatible");
+        });
+    }
+
+    [Test]
+    public void StopReason_SerializesAsAReadableString() {
+        var json = JObject.Parse(JsonConvert.SerializeObject(new HocusFocusReport { StopReason = AutoFocusStopReason.TargetReached }));
+        Assert.That(json[nameof(HocusFocusReport.StopReason)].Value<string>(), Is.EqualTo("TargetReached"));
+    }
+
+    [Test]
+    public void GenerateReport_WithNoLiveFits_BuildsAndRecordsTheStopReason() {
+        // An early-stopped run carries the last LIVE fits, which may be entirely absent (fewer than 3 points measured).
+        var profile = Substitute.For<IProfileService>();
+        var detector = Substitute.For<IStarDetection>();
+        detector.Name.Returns("Test detector");
+
+        var report = HocusFocusReport.GenerateReport(
+            profileService: profile,
+            starDetector: detector,
+            focusPoints: new List<ScatterErrorPoint> { new ScatterErrorPoint(10005, 1.166, 0, 0.1) },
+            initialFocusPosition: 9980,
+            initialHFR: 2.6,
+            finalHFR: 1.166,
+            focusPoint: new OxyPlot.DataPoint(10005, 1.166),
+            fittings: new AutoFocusFitting(),
+            lastFocusPoint: null,
+            temperature: 10.0,
+            filter: "L",
+            region: StarDetectionRegion.Full,
+            hocusFocusStarDetectionOptions: Substitute.For<IStarDetectionOptions>(),
+            hocusFocusAutoFocusOptions: Substitute.For<IAutoFocusOptions>(),
+            duration: TimeSpan.FromSeconds(12),
+            stopReason: AutoFocusStopReason.TargetReached);
+
+        Assert.Multiple(() => {
+            Assert.That(report.StopReason, Is.EqualTo(AutoFocusStopReason.TargetReached));
+            Assert.That(report.CalculatedFocusPoint.Position, Is.EqualTo(10005), "the result is the measured point");
+            Assert.That(report.FinalHFR, Is.EqualTo(1.166));
+            Assert.That(report.Intersections.HyperbolicMinimum, Is.Null);
+            Assert.That(report.Intersections.TrendLineIntersection, Is.Null);
+            Assert.That(report.Fittings.Hyperbolic, Is.EqualTo(""));
+            Assert.That(double.IsNaN(report.RSquares.Hyperbolic), Is.True);
         });
     }
 }
